@@ -46,6 +46,8 @@ Console.WriteLine($"打开 http://127.0.0.1:{server.Port}/");
 | 编辑属性 | 选中节点后在右栏改端口、端点、重试退避、心跳、协议参数 |
 | 校验 | 先校验再应用；失败项会在对应节点上标红 |
 | 保存并应用 | 热应用，返回新增/更新/删除/未变 计数 |
+| 导出配置 | 把当前编排结果存成 JSON 文件（图 + 运行配置） |
+| 导入配置 | 选一个 JSON 文件，恢复画布并立即应用 |
 | 删除节点 / 连线 | 选中后删除，再次应用即生效 |
 
 ## 节点与端口（连接约束）
@@ -247,6 +249,49 @@ var engine = new OrchestrationEngine(protocols, nodeTypes: nodeTypes);
 | GET | `/api/state` | 运行时状态：各节点状态、就绪数、会话数、事件流 |
 | POST | `/api/validate` | 仅校验，不应用；返回可定位到节点的 `issues` |
 | POST | `/api/apply` | 编译并热应用 |
+| GET | `/api/export?name=` | 导出可保存文档（图 + 运行配置），带下载响应头 |
+| POST | `/api/import` | 从文档导入并应用 |
+
+## 编排结果可保存成配置文件
+
+编排不只活在内存里：可以导出成 JSON 文件、纳入版本库、改完再导入。
+
+```bash
+# 导出（浏览器点「导出配置」同效）
+curl -s 'http://127.0.0.1:8110/api/export?name=line-a' -o line-a.json
+
+# 导入并应用
+curl -s -X POST http://127.0.0.1:8110/api/import \
+     -H 'Content-Type: application/json' --data-binary @line-a.json
+```
+
+文件结构区分**图**与**运行配置**两件事：
+
+| 字段 | 内容 | 用途 |
+| --- | --- | --- |
+| `formatVersion` | 格式版本 | 加载时判断兼容性，过高直接拒绝 |
+| `graph` | 节点、连线、坐标、颜色 | 完整还原画布，继续编辑 |
+| `sessions` | 编译出的运行配置 | 跳过编译器直接启动 |
+
+图尚未通过校验时 `sessions` 为 `null`——这种文档仍可保存（编辑到一半能落盘），
+加载后需要重新编译才能启动。
+
+导出的 `sessions` 是标准 `SessionDescriptor`，因此**可以脱离编排服务**直接跑：
+
+```csharp
+var doc = await OrchestrationDocument.LoadAsync("line-a.json");
+var catalog = new SessionCatalog().UseBuiltInKinds();
+var (set, report) = await catalog.StartFromJsonAsync(
+    JsonSerializer.Serialize(new SessionFileConfig { Sessions = doc.Sessions! },
+        SessionJsonContext.Default.SessionFileConfig));
+```
+
+代码里也可以直接导出 / 导入：
+
+```csharp
+await engine.SaveDocumentAsync("line-a.json", "line-a");
+await engine.ImportDocumentAsync("line-a.json");
+```
 
 ## 编排模型
 

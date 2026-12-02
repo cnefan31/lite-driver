@@ -257,6 +257,30 @@ def main():
     else:
         print(f"  客户端发送 {send['bytesWritten']} 字节，会话 {send['sessionCount']}")
 
+        # 7) 编排结果可保存成配置文件，并能从该文件重新导入
+    print("=== 导出 / 导入往返 ===")
+    try:
+        raw = urllib.request.urlopen(BASE + "/api/export?name=ci-doc", timeout=30)
+        disp = raw.headers.get("Content-Disposition") or ""
+        doc = json.loads(raw.read())
+        if doc.get("formatVersion") != 1:
+            failures += fail(f"导出文档格式版本异常: {doc.get('formatVersion')!r}")
+        if not (doc.get("graph") or {}).get("nodes"):
+            failures += fail("导出文档缺少图节点")
+        if not (doc.get("sessions") or []):
+            failures += fail("导出文档缺少运行配置（图应已编译通过）")
+        if "attachment" not in disp:
+            failures += fail(f"导出未声明为下载附件: {disp!r}")
+
+        # call() 已剥掉外层信封，这里拿到的就是 ApplyReport。
+        report = call("/api/import", doc)
+        if report.get("message") != "已应用":
+            failures += fail(f"从导出的文档重新导入失败: {report}")
+        else:
+            print(f"  导出含 {len(doc['graph']['nodes'])} 节点 / {len(doc['sessions'])} 会话，重新导入成功")
+    except Exception as ex:
+        failures += fail(f"导出/导入往返异常: {ex}")
+
     print("ALL CHECKS PASSED" if failures == 0 else f"{failures} CHECK(S) FAILED")
     return failures
 

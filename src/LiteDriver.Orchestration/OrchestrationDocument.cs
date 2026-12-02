@@ -1,0 +1,121 @@
+using System.Text.Json;
+using LiteDriver.Configuration;
+
+namespace LiteDriver.Orchestration;
+
+/// <summary>
+/// 编排结果的可保存文档：把一张编排图连同它的运行配置一起落盘，
+/// 之后可直接读回来重新应用，无需重新拖拽。
+/// <para>
+/// 刻意区分两件事：
+/// </para>
+/// <list type="bullet">
+///   <item><b>图（Graph）</b>：节点、连线、坐标、颜色——人编辑的产物，含布局信息。</item>
+///   <item><b>会话（Sessions）</b>：编译出的运行配置——机器消费的产物，无布局信息。</item>
+/// </list>
+/// <para>
+/// 两者一起保存，既能完整还原画布继续编辑，也能跳过编译器直接启动会话。
+/// <see cref="FormatVersion"/> 用于未来格式演进时做兼容判断。
+/// </para>
+/// </summary>
+public sealed class OrchestrationDocument
+{
+    /// <summary>当前格式版本。改动字段语义时递增。</summary>
+    public const int CurrentFormatVersion = 1;
+
+    /// <summary>格式版本，用于加载时判断兼容性。</summary>
+    public int FormatVersion { get; set; } = CurrentFormatVersion;
+
+    /// <summary>文档名，仅用于人阅读与区分多份配置。</summary>
+    public string Name { get; set; } = "";
+
+    /// <summary>最近一次成功保存的时间（UTC ISO 8601）。</summary>
+    public string? SavedAt { get; set; }
+
+    /// <summary>编排图：节点、连线与布局。</summary>
+    public OrchestrationGraph Graph { get; set; } = new();
+
+    /// <summary>
+    /// 编译出的会话配置。为 <c>null</c> 表示保存时图尚未通过校验——
+    /// 这种文档只能用于继续编辑，加载后必须重新编译才能启动。
+    /// </summary>
+    public SessionDescriptor[]? Sessions { get; set; }
+
+    /// <summary>是否可直接启动（保存时编译通过，含运行配置）。</summary>
+    public bool IsRunnable => Sessions is { Length: > 0 };
+
+    /// <summary>序列化为可读 JSON（中文不转义），便于纳入版本库人工 diff。</summary>
+    public string ToJson() => JsonSerializer.Serialize(this, OrchestrationJsonContext.Relaxed.OrchestrationDocument);
+
+    /// <summary>从 JSON 解析。格式版本过新时拒绝，避免旧程序误解新字段。</summary>
+    /// <exception cref="JsonException">JSON 非法或格式版本不受支持。</exception>
+    public static OrchestrationDocument Parse(string json)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(json);
+
+        var document = JsonSerializer.Deserialize(json, OrchestrationJsonContext.Relaxed.OrchestrationDocument)
+            ?? throw new JsonException("文档为空或不是合法 JSON 对象");
+
+        if (document.FormatVersion > CurrentFormatVersion)
+        {
+            throw new JsonException(
+                $"文档格式版本 {document.FormatVersion} 高于本程序支持的 {CurrentFormatVersion}，请升级后再用");
+        }
+
+        document.Graph ??= new OrchestrationGraph();
+        document.Graph.Nodes ??= [];
+        document.Graph.Edges ??= [];
+        return document;
+    }
+
+    /// <summary>从文件读取。</summary>
+    public static async ValueTask<OrchestrationDocument> LoadAsync(
+        string path,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(path);
+        var json = await File.ReadAllTextAsync(path, cancellationToken).ConfigureAwait(false);
+        return Parse(json);
+    }
+
+    /// <summary>写入文件。目录不存在时自动创建。</summary>
+    public async ValueTask SaveAsync(string path, CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(path);
+
+        var directory = Path.GetDirectoryName(Path.GetFullPath(path));
+        if (!string.IsNullOrEmpty(directory) && !Directory.Exists(directory))
+        {
+            Directory.CreateDirectory(directory);
+        }
+
+        SavedAt = DateTime.UtcNow.ToString("O", System.Globalization.CultureInfo.InvariantCulture);
+        await File.WriteAllTextAsync(path, ToJson(), cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// 由引擎当前状态生成文档。<paramref name="compile"/> 用于顺带写入运行配置；
+    /// 编译失败时 <see cref="Sessions"/> 为 <c>null</c>，文档仍可用于继续编辑。
+    /// </summary>
+    public static OrchestrationDocument FromGraph(
+        OrchestrationGraph graph,
+        string? name = null,
+        Func<OrchestrationGraph, CompileResult>? compile = null)
+    {
+        ArgumentNullException.ThrowIfNull(graph);
+
+        var document = new OrchestrationDocument
+        {
+            Name = name ?? "",
+            Graph = graph.Clone()
+        };
+
+        if (compile is not null)
+        {
+            var result = compile(graph);
+            document.Sessions = result.Ok ? result.Sessions?.ToArray() : null;
+        }
+
+        return document;
+    }
+}

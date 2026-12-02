@@ -261,6 +261,9 @@
   </select>
   <button class="ghost" id="btnEvents">事件</button>
   <button class="ghost" id="btnValidate">校验</button>
+  <button class="ghost" id="btnExport">导出配置</button>
+  <button class="ghost" id="btnImport">导入配置</button>
+  <input type="file" id="fileImport" accept="application/json,.json" style="display:none">
   <button class="primary" id="btnApply">保存并应用</button>
 </div>
 
@@ -1534,6 +1537,68 @@ $('btnApply').onclick = async () => {
     }
   }catch(e){ setMsg('应用异常：' + e.message, 'bad'); toast('应用异常', 'bad'); }
   finally{ btn.disabled = false; btn.textContent = '保存并应用'; }
+};
+
+// 导出当前编排结果为配置文件：图与运行配置一起保存，可直接纳入版本库。
+$('btnExport').onclick = async () => {
+  try{
+    const name = (prompt('配置文件名（可留空）', 'orchestration') || '').trim();
+    const url = '/api/export' + (name ? '?name=' + encodeURIComponent(name) : '');
+    const res = await fetch(url);
+    if(!res.ok) throw new Error('HTTP ' + res.status);
+
+    const text = await res.text();
+    // 校验一次，避免把后端异常当文件存下来。
+    const doc = JSON.parse(text);
+    if(!doc.graph) throw new Error('导出的内容不含图');
+
+    const blob = new Blob([text], { type: 'application/json' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = (name || 'orchestration') + '.json';
+    a.click();
+    URL.revokeObjectURL(a.href);
+
+    const runnable = Array.isArray(doc.sessions) && doc.sessions.length > 0;
+    setMsg('已导出' + (runnable ? '（含运行配置）' : '（图未通过校验，仅含画布）'), 'ok');
+  }catch(e){ setMsg('导出失败：' + e.message, 'bad'); }
+};
+
+// 导入配置文件：恢复画布并立即应用。
+$('btnImport').onclick = () => $('fileImport').click();
+$('fileImport').onchange = async e => {
+  const file = e.target.files && e.target.files[0];
+  if(!file) return;
+  try{
+    setMsg('导入中…');
+    const text = await file.text();
+
+    const res = await fetch('/api/import', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: text
+    });
+    const r = await res.json();
+    if(!r.ok || !r.data || !r.data.ok){
+      const issues = (r.data && r.data.issues) || [];
+      setMsg('导入失败：' + (issues.map(i=>i.message).join('；') || r.error || '未知原因'), 'bad');
+      toast('导入失败', 'bad');
+      return;
+    }
+
+    // 用导入的图替换画布，再刷新状态。
+    const doc = JSON.parse(text);
+    if(doc.graph){
+      state.nodes = (doc.graph.nodes || []).map(n => ({...n, settings: {...(n.settings||{})}}));
+      state.edges = (doc.graph.edges || []).map(edge => ({...edge}));
+      state.selected = null;
+      state.nextId = 1;
+      renderNodes(); renderProps();
+    }
+
+    toast('导入并应用成功', 'ok');
+    setMsg(`已导入并应用 rev=${r.data.revision}`, 'ok');
+    await refresh();
+  }catch(e){ setMsg('导入异常：' + e.message, 'bad'); }
+  finally{ e.target.value = ''; }
 };
 
 $('btnEvents').onclick = () => $('drawer').classList.toggle('open');

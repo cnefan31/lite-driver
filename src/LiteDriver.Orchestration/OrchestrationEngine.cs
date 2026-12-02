@@ -260,6 +260,53 @@ public sealed class OrchestrationEngine : IAsyncDisposable, INodeTypeCatalogView
         }
     }
 
+    /// <summary>
+    /// 导出当前编排结果为可保存文档：含图（布局）与编译出的运行配置。
+    /// 图未通过校验时 <see cref="OrchestrationDocument.Sessions"/> 为 <c>null</c>，
+    /// 文档仍可保存用于继续编辑。
+    /// </summary>
+    public OrchestrationDocument ExportDocument(string? name = null) =>
+        OrchestrationDocument.FromGraph(CurrentGraph, name, Validate);
+
+    /// <summary>把当前编排结果写入文件。</summary>
+    public async ValueTask SaveDocumentAsync(
+        string path,
+        string? name = null,
+        CancellationToken ct = default) =>
+        await ExportDocument(name).SaveAsync(path, ct).ConfigureAwait(false);
+
+    /// <summary>
+    /// 从文档导入并立即应用。文档未含运行配置（保存时未通过校验）时先就地编译，
+    /// 编译失败则不应用、原样返回问题清单。
+    /// </summary>
+    public async ValueTask<ApplyReport> ImportDocumentAsync(
+        OrchestrationDocument document,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(document);
+
+        if (!document.IsRunnable)
+        {
+            var compiled = Validate(document.Graph);
+            if (!compiled.Ok)
+            {
+                return new ApplyReport(
+                    false, _revision, "文档未含运行配置且当前图编译失败", compiled.Issues, 0, 0, 0, 0);
+            }
+        }
+
+        return await ApplyAsync(document.Graph, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>从文件导入并应用。</summary>
+    public async ValueTask<ApplyReport> ImportDocumentAsync(
+        string path,
+        CancellationToken ct = default)
+    {
+        var document = await OrchestrationDocument.LoadAsync(path, ct).ConfigureAwait(false);
+        return await ImportDocumentAsync(document, ct).ConfigureAwait(false);
+    }
+
     /// <summary>读取编译预览：不应用，只返回编译问题，供前端「校验」按钮使用。</summary>
     public CompileResult Validate(OrchestrationGraph graph) =>
         GraphCompiler.Compile(graph, [.. _protocolMap.Keys], _nodeTypes, this);

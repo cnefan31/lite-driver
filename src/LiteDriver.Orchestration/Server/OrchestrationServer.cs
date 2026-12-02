@@ -56,7 +56,8 @@ public sealed class OrchestrationServer : IAsyncDisposable
                  {
                      "/", "/index.html", "/api/health", "/api/state", "/api/protocols",
                      "/api/validate", "/api/apply", "/api/graph",
-                     "/api/nodetypes", "/api/connectable", "/api/registry", "/api/send", "/api/process"
+                     "/api/nodetypes", "/api/connectable", "/api/registry", "/api/send", "/api/process",
+                     "/api/export", "/api/import"
                  })
         {
             server.AllowAnonymous(path);
@@ -200,6 +201,67 @@ public sealed class OrchestrationServer : IAsyncDisposable
                 }
 
                 var report = await _engine.ApplyAsync(graph).ConfigureAwait(false);
+                await JsonAsync(res,
+                    ApiEnvelope<ApplyReport>.Success(report),
+                    OrchestrationJsonContext.Relaxed.ApiEnvelopeApplyReport).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                await FailAsync(res, ex.Message).ConfigureAwait(false);
+            }
+        });
+
+        // 导出编排结果为可保存文档（含图与运行配置），浏览器可直接下载成文件。
+        server.Map("/api/export", (req, res) =>
+        {
+            try
+            {
+                var name = req.QueryString["name"];
+                var document = _engine.ExportDocument(name);
+                var json = document.ToJson();
+
+                res.StatusCode = 200;
+                res.ContentType = "application/json; charset=utf-8";
+                var fileName = string.IsNullOrWhiteSpace(name) ? "orchestration.json" : name + ".json";
+                res.AddHeader("Content-Disposition", "attachment; filename=\"" + fileName + "\"");
+                var bytes = System.Text.Encoding.UTF8.GetBytes(json);
+                res.ContentLength64 = bytes.Length;
+                res.OutputStream.Write(bytes, 0, bytes.Length);
+                res.OutputStream.Close();
+            }
+            catch (Exception ex)
+            {
+                return FailAsync(res, ex.Message);
+            }
+
+            return Task.CompletedTask;
+        });
+
+        // 从文档导入并应用。请求体既可以是文档本身，也可以只给图。
+        server.Map("/api/import", async (req, res) =>
+        {
+            try
+            {
+                using var reader = new StreamReader(req.InputStream, System.Text.Encoding.UTF8);
+                var body = await reader.ReadToEndAsync().ConfigureAwait(false);
+                if (string.IsNullOrWhiteSpace(body))
+                {
+                    await FailAsync(res, "请求体为空").ConfigureAwait(false);
+                    return;
+                }
+
+                OrchestrationDocument document;
+                try
+                {
+                    document = OrchestrationDocument.Parse(body);
+                }
+                catch (System.Text.Json.JsonException ex)
+                {
+                    await FailAsync(res, "文档解析失败：" + ex.Message).ConfigureAwait(false);
+                    return;
+                }
+
+                var report = await _engine.ImportDocumentAsync(document).ConfigureAwait(false);
                 await JsonAsync(res,
                     ApiEnvelope<ApplyReport>.Success(report),
                     OrchestrationJsonContext.Relaxed.ApiEnvelopeApplyReport).ConfigureAwait(false);

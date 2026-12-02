@@ -1,11 +1,19 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using LiteDriver.Configuration;
 
 namespace LiteDriver.Orchestration;
 
 /// <summary>编排库的源生成 JSON 契约。禁用反射式序列化，保证 AOT 可用。</summary>
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase, UseStringEnumConverter = true)]
+[JsonSerializable(typeof(OrchestrationDocument))]
 [JsonSerializable(typeof(OrchestrationGraph))]
+[JsonSerializable(typeof(SessionDescriptor))]
+[JsonSerializable(typeof(SessionDescriptor[]))]
+[JsonSerializable(typeof(ChannelDescriptor))]
+[JsonSerializable(typeof(ChannelDescriptor[]))]
+[JsonSerializable(typeof(EndpointDescriptor))]
+[JsonSerializable(typeof(EndpointDescriptor[]))]
 [JsonSerializable(typeof(GraphNode))]
 [JsonSerializable(typeof(GraphEdge))]
 [JsonSerializable(typeof(List<GraphNode>))]
