@@ -694,4 +694,31 @@ public sealed class OrchestrationCompilerTests
             Assert.DoesNotContain(t.Fields, f => f.Key == "codecId");
         }
     }
+
+    [Fact]
+    public void Should_StartFromScratchWithBoundPlaceholder()
+    {
+        // 开箱示例含占位节点，它必须绑定到真实端口，否则一点校验就失败。
+        var g = Graph(
+            [Server("s", 0), Decoder("d"), Sink("k"), Proxy("p", "k", "in")],
+            ("s", "out", "d", "in"), ("d", "out", "k", "in"));
+
+        var result = Compile(g);
+
+        Assert.True(result.Ok, string.Join("；", result.Issues.Select(i => i.Message)));
+    }
+
+    [Fact]
+    public void Should_RejectUnboundPlaceholder()
+    {
+        // 未绑定的占位节点必须报错，而不是静默忽略。
+        var g = Graph(
+            [Server("s", 0), Decoder("d"), Sink("k"), Node("p", "placeholder")],
+            ("s", "out", "d", "in"), ("d", "out", "k", "in"));
+
+        var result = Compile(g);
+
+        Assert.False(result.Ok);
+        Assert.Contains(result.Issues, i => i.NodeId == "p");
+    }
 }

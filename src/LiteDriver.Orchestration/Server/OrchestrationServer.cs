@@ -212,12 +212,33 @@ public sealed class OrchestrationServer : IAsyncDisposable
         });
 
         // 导出编排结果为可保存文档（含图与运行配置），浏览器可直接下载成文件。
-        server.Map("/api/export", (req, res) =>
+        // 默认导出「已应用」的图；带 body 时改为导出请求体里的画布（未应用的编辑也能存）。
+        server.Map("/api/export", async (req, res) =>
         {
             try
             {
                 var name = req.QueryString["name"];
-                var document = _engine.ExportDocument(name);
+                OrchestrationDocument document;
+
+                if (req.HasEntityBody)
+                {
+                    // 前端传当前画布：允许把「还没应用」的编辑也导出成文件。
+                    using var reader = new StreamReader(req.InputStream, System.Text.Encoding.UTF8);
+                    var body = await reader.ReadToEndAsync().ConfigureAwait(false);
+                    var graph = string.IsNullOrWhiteSpace(body)
+                        ? null
+                        : System.Text.Json.JsonSerializer.Deserialize(
+                            body, OrchestrationJsonContext.Relaxed.OrchestrationGraph);
+
+                    document = graph is null
+                        ? _engine.ExportDocument(name)
+                        : OrchestrationDocument.FromGraph(graph, name, _engine.Validate);
+                }
+                else
+                {
+                    document = _engine.ExportDocument(name);
+                }
+
                 var json = document.ToJson();
 
                 res.StatusCode = 200;
@@ -231,10 +252,8 @@ public sealed class OrchestrationServer : IAsyncDisposable
             }
             catch (Exception ex)
             {
-                return FailAsync(res, ex.Message);
+                await FailAsync(res, ex.Message).ConfigureAwait(false);
             }
-
-            return Task.CompletedTask;
         });
 
         // 从文档导入并应用。请求体既可以是文档本身，也可以只给图。

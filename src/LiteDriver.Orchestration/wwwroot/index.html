@@ -1544,7 +1544,12 @@ $('btnExport').onclick = async () => {
   try{
     const name = (prompt('配置文件名（可留空）', 'orchestration') || '').trim();
     const url = '/api/export' + (name ? '?name=' + encodeURIComponent(name) : '');
-    const res = await fetch(url);
+    // 把当前画布一起提交：未「保存并应用」的编辑也能导出成文件。
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(buildGraph())
+    });
     if(!res.ok) throw new Error('HTTP ' + res.status);
 
     const text = await res.text();
@@ -1560,7 +1565,8 @@ $('btnExport').onclick = async () => {
     URL.revokeObjectURL(a.href);
 
     const runnable = Array.isArray(doc.sessions) && doc.sessions.length > 0;
-    setMsg('已导出' + (runnable ? '（含运行配置）' : '（图未通过校验，仅含画布）'), 'ok');
+    const n = (doc.graph && doc.graph.nodes || []).length;
+    setMsg('已导出 ' + n + ' 个节点' + (runnable ? '（含运行配置，可直接启动）' : '（图未通过校验，仅含画布，加载后需重新校验）'), runnable ? 'ok' : 'bad');
   }catch(e){ setMsg('导出失败：' + e.message, 'bad'); }
 };
 
@@ -1689,6 +1695,10 @@ async function loadInitial(){
   const sink = mk('sink', '出口', 560, 330);
   // 占位节点：仅用于撑开走线空间，不被编译、不参与数据流
   const ph = mk('placeholder', '占位', 850, 330);
+  // 占位节点只是端口代理，必须绑定到某个真实节点的端口才有意义；
+  // 否则校验会报「未绑定节点」，开箱示例直接不可用。
+  ph.settings['targetNode'] = sink.id;
+  ph.settings['targetPort'] = 'in';
 
   state.nodes = [c, dec, h, enc, sNode, dec2, sink, ph];
   state.edges = [
