@@ -91,6 +91,39 @@ public readonly struct InboundSessionHandle
     }
 
     /// <summary>
+    /// 向该入站会话写一帧原始载荷；失败返回 <c>false</c> 而不抛异常。
+    /// 供「广播回写」这类需要逐连接容错的场景使用。
+    /// </summary>
+    public async ValueTask<bool> TrySendFrameAsync(
+        ReadOnlyMemory<byte> payload,
+        CancellationToken cancellationToken = default)
+    {
+        if (_runner is null)
+        {
+            return false;
+        }
+
+        if (!_runner.TryEnqueue(payload.Span, out var sent))
+        {
+            return false;
+        }
+
+        if (sent is not null)
+        {
+            try
+            {
+                await sent.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or TimeoutException)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>
     /// 向该入站会话写一条业务消息：先按该会话配置的 <c>codecId</c> 编码，再分帧写出。
     /// 返回 <c>false</c> 表示未配置 codec、编码失败或写队列已满；不抛异常，便于批量回写。
     /// </summary>

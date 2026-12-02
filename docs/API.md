@@ -166,6 +166,10 @@ await using (set)
 发送类返回 `SendResult(Written, BytesWritten, ErrorCode)`，**用返回值表达失败而不抛异常**，
 便于批量下发时逐条判定。未配置 codec 时 `SendMessageAsync` 返回 `ErrorCode = "no-codec"`。
 
+> **服务端通道同样可写**：`SendFrameAsync(channelId, ...)` 在服务端通道上会广播给该通道
+> 当前全部活动连接，用于「收到上报后回写」的闭环；没有活动连接时返回
+> `ErrorCode = "no-active-connection"`。
+
 ### 收消息：回调
 
 业务在 `OnMessage` 注册的委托接收所有入站消息：

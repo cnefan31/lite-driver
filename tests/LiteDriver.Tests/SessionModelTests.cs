@@ -665,4 +665,71 @@ public sealed class SessionModelTests
         Assert.Equal("PING", Encoding.ASCII.GetString(frame!.Payload.Span[2..]));
         Assert.Single(session.GetInboundSessions("report"));
     }
+
+    [Fact]
+    public async Task Should_BroadcastToActiveConnectionsOnServerChannel()
+    {
+        // 服务端通道也要可写：收到上报后回写是同一条连接的常见需求。
+        await using var session = NewSession();
+
+        await session.StartAsync(new SessionDescriptor
+        {
+            SessionId = "srv-write",
+            KindId = "line-lp",
+            Channels =
+            [
+                new ChannelDescriptor
+                {
+                    ChannelId = "report", Direction = ChannelDirection.Server, Host = "127.0.0.1", Port = 0
+                }
+            ]
+        });
+
+        var port = session.GetBoundPort("report");
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, port);
+
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (DateTime.UtcNow < deadline && session.GetConnectionCount("report") == 0)
+        {
+            await Task.Delay(20);
+        }
+
+        // 服务端通道写入应广播到活动连接。
+        var sent = await session.SendFrameAsync("report", "PONG"u8.ToArray());
+        Assert.True(sent.Written, sent.ErrorCode);
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var stream = client.GetStream();
+        var header = new byte[2];
+        await stream.ReadExactlyAsync(header, cts.Token);
+        var length = (header[0] << 8) | header[1];
+        var payload = new byte[length];
+        await stream.ReadExactlyAsync(payload, cts.Token);
+        Assert.Equal("PONG", Encoding.ASCII.GetString(payload));
+    }
+
+    [Fact]
+    public async Task Should_ReportNoActiveConnectionWhenServerChannelIdle()
+    {
+        // 没有活动连接时应给出明确错误码，而不是静默成功或抛异常。
+        await using var session = NewSession();
+
+        await session.StartAsync(new SessionDescriptor
+        {
+            SessionId = "srv-idle",
+            KindId = "line-lp",
+            Channels =
+            [
+                new ChannelDescriptor
+                {
+                    ChannelId = "report", Direction = ChannelDirection.Server, Host = "127.0.0.1", Port = 0
+                }
+            ]
+        });
+
+        var sent = await session.SendFrameAsync("report", "X"u8.ToArray());
+        Assert.False(sent.Written);
+        Assert.Equal("no-active-connection", sent.ErrorCode);
+    }
 }

@@ -276,12 +276,42 @@ public sealed class Session : IAsyncDisposable, IDisposable
         return SendFrameAsync(channelId, payload, cancellationToken);
     }
 
-    /// <summary>沿指定通道发一帧原始载荷。</summary>
+    /// <summary>
+    /// 沿指定通道发一帧原始载荷。
+    /// <para>
+    /// 服务端通道同样可写：写入会广播给该通道当前的全部活动连接，
+    /// 用于「收到上报后回写」的闭环场景。没有活动连接时返回
+    /// <c>ErrorCode = "no-active-connection"</c>。
+    /// </para>
+    /// </summary>
     public async ValueTask<SendResult> SendFrameAsync(
         string channelId,
         ReadOnlyMemory<byte> payload,
         CancellationToken cancellationToken = default)
     {
+        // 服务端通道：广播给当前全部活动连接。
+        if (_servers.TryGetValue(channelId, out var server))
+        {
+            var handles = server.SnapshotHandles();
+            if (handles.Length == 0)
+            {
+                return SendResult.Fail("no-active-connection");
+            }
+
+            var written = 0;
+            foreach (var handle in handles)
+            {
+                if (await handle.TrySendFrameAsync(payload, cancellationToken).ConfigureAwait(false))
+                {
+                    written++;
+                }
+            }
+
+            return written > 0
+                ? SendResult.Ok(payload.Length)
+                : SendResult.Fail("write-failed");
+        }
+
         var client = ResolveWritable(channelId, out var error);
         if (client is null)
         {

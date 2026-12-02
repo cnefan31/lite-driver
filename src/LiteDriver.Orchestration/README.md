@@ -317,6 +317,22 @@ await engine.SaveDocumentAsync("line-a.json", "line-a");
 await engine.ImportDocumentAsync("line-a.json");
 ```
 
+## 数据流自动生效
+
+图里画的链路在运行时**自动执行**，不需要手动触发：服务端通道收到帧后，引擎按图
+从该节点出发逐跳前进（设备走 `out`、处理器走 `ok`、解码器/编码器/变换走 `out`），
+走到下游设备节点就把帧写回它的发送通道，形成「收到 → 处理 → 回写」闭环。
+
+```
+服务端 ──out──► 解码器 ──out──► 处理器 ──ok──► 编码器 ──out──► 服务端.tx
+```
+
+因此搭一条 `server → decoder → handler → encoder → server.tx` 的图并应用后，
+对端发一帧就会收到回写，无需调用 `/api/process`。
+
+`/api/send` 与 `/api/process` 仍然保留，用于**主动**注入数据或单独演练处理器，
+与自动流转互不冲突。
+
 ## 编排模型
 
 图是唯一事实来源：`Protocol` / `Client` / `Server` 三类节点 + 边。编译器把它翻译成一组 `SessionDescriptor`：

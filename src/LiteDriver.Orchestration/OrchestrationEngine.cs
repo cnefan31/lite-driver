@@ -48,6 +48,13 @@ public sealed class OrchestrationEngine : IAsyncDisposable, INodeTypeCatalogView
 
     /// <summary>每个 Session 已生效的描述签名；签名变化才重建，未变化则保留。</summary>
     private readonly Dictionary<string, string> _sessionSignatures = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// 当前生效的下游路由：源节点 → 它后面紧跟的节点序列。
+    /// 入站帧按此自动向下流转，使图里画的链路在运行时真正生效。
+    /// </summary>
+    private volatile IReadOnlyDictionary<string, string[]> _downstream =
+        new Dictionary<string, string[]>(StringComparer.Ordinal);
     private OrchestrationGraph _graph = new();
     private long _revision;
     private string? _lastError;
@@ -352,10 +359,11 @@ public sealed class OrchestrationEngine : IAsyncDisposable, INodeTypeCatalogView
     /// <summary>为一个设备节点构建独立 Session。注册表在 Build 时冻结。</summary>
     private Session BuildSession(SessionDescriptor descriptor)
     {
-        _ = descriptor;
-
         // 注册表在 Build 时冻结；所有协议必须在编译期静态可达。
-        var builder = new SessionCatalog();
+        var builder = new SessionCatalog()
+            // 入站帧交给引擎自动向下游流转：图里画的链路因此真正生效，
+            // 而不是只有手动 /api/process 才走数据流。
+            .OnMessage(HandleInboundAsync);
         foreach (var protocol in _protocols)
         {
             var factory = protocol.Factory;
@@ -383,6 +391,85 @@ public sealed class OrchestrationEngine : IAsyncDisposable, INodeTypeCatalogView
         }
 
         return builder.UseObserver(_observer).Build();
+    }
+
+    /// <summary>
+    /// 入站帧的自动流转：按图找到这条连接的源节点，沿链路走到下游设备节点的
+    /// <c>tx</c>，把原始帧写回去。这样图里画的链路在运行时真正生效，
+    /// 而不是只有手动调 /api/process 才走数据流。
+    /// <para>
+    /// 逐跳推进规则：设备节点从 <c>out</c> 出发；处理器节点走 <c>ok</c> 输出；
+    /// 解码器/编码器/变换节点都从 <c>out</c> 继续。遇到设备节点即写回并结束。
+    /// </para>
+    /// </summary>
+    private async ValueTask HandleInboundAsync(SessionMessage message, CancellationToken ct)
+    {
+        var graph = CurrentGraph;
+        var current = graph.Nodes.FirstOrDefault(n =>
+            string.Equals(n.Id, message.ChannelId, StringComparison.Ordinal));
+        if (current is null)
+        {
+            return;
+        }
+
+        var guard = 0;
+        while (guard++ < 64)
+        {
+            // 处理器按成功口走，其余节点按 out 走。
+            var fromPort = current.NodeType == "handler" ? "ok" : "out";
+
+            var edge = graph.Edges.FirstOrDefault(e =>
+                string.Equals(e.From, current.Id, StringComparison.Ordinal) &&
+                string.Equals(e.FromPort, fromPort, StringComparison.Ordinal));
+            if (edge is null)
+            {
+                return;
+            }
+
+            var next = graph.Nodes.FirstOrDefault(n => string.Equals(n.Id, edge.To, StringComparison.Ordinal));
+            if (next is null)
+            {
+                return;
+            }
+
+            // 走到设备节点：把原始帧写进它的发送通道，闭环结束。
+            if (next.NodeType is "client" or "server")
+            {
+                await ForwardToDeviceAsync(next, message, ct).ConfigureAwait(false);
+                return;
+            }
+
+            current = next;
+        }
+    }
+
+    /// <summary>把入站帧原样写回某个设备节点的发送通道。</summary>
+    private async ValueTask ForwardToDeviceAsync(
+        GraphNode deviceNode,
+        SessionMessage message,
+        CancellationToken ct)
+    {
+        var sessionId = string.IsNullOrWhiteSpace(deviceNode.Get("deviceId"))
+            ? deviceNode.Get("listenerId")
+            : deviceNode.Get("deviceId");
+        if (string.IsNullOrWhiteSpace(sessionId))
+        {
+            sessionId = deviceNode.Id;
+        }
+
+        if (!_sessions.TryGetValue(sessionId, out var target))
+        {
+            return;
+        }
+
+        try
+        {
+            var r = await target.SendFrameAsync(sessionId, message.Payload, ct).ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            // 单个下游写失败不影响其它链路。
+        }
     }
 
     /// <summary>
