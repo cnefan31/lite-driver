@@ -78,41 +78,6 @@ internal sealed class KindRegistry
 /// <summary>读取 <c>kindSettings</c> 固定键的小工具，供种类实现校验与解析参数。</summary>
 public static class KindSettingsReader
 {
-    /// <summary>从 <c>kindSettings</c> 中读取一个必填的正整数。</summary>
-    public static string? RequirePositiveInt(ReadOnlySpan<byte> settings, string property, out int value)
-    {
-        value = 0;
-        if (settings.IsEmpty)
-        {
-            return $"缺少 kindSettings.{property}";
-        }
-
-        JsonDocument document;
-        try
-        {
-            document = JsonDocument.Parse(settings.ToArray());
-        }
-        catch (JsonException ex)
-        {
-            return "kindSettings 不是合法 JSON：" + ex.Message;
-        }
-
-        using (document)
-        {
-            if (!document.RootElement.TryGetProperty(property, out var element))
-            {
-                return $"缺少 kindSettings.{property}";
-            }
-
-            if (!element.TryGetInt32(out value) || value <= 0)
-            {
-                return $"kindSettings.{property} 必须是正整数";
-            }
-
-            return null;
-        }
-    }
-
     /// <summary>把 <c>kindSettings</c> 包成只读取值器，便于种类实现按固定键读参数。</summary>
     public static KindSettingsValues Read(JsonElement? settings) => new(settings);
 

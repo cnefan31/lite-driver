@@ -468,4 +468,52 @@ public sealed class SessionModelTests
 
         await sessionB.DisposeAsync();
     }
+
+    [Fact]
+    public async Task Should_ReleaseClientChannelsWhenServerBindFails()
+    {
+        // 绑定失败时两条通道都要释放。客户端通道此时已创建（持有 CancellationTokenSource）
+        // 但尚未 Start()，漏掉不会立刻表现为连接泄漏，却会留下未释放的 CTS；
+        // 本用例锁定「失败后不残留任何已登记通道、也不继续拨号」这一可观察行为。
+        await using var occupied = new CountingPeer();
+        occupied.Start();
+        await using var peer = new CountingPeer();
+        peer.Start();
+
+        await using var session = NewSession();
+        var start = await session.StartAsync(new SessionDescriptor
+        {
+            SessionId = "mixed-fail",
+            KindId = "line-lp",
+            Channels =
+            [
+                new ChannelDescriptor
+                {
+                    ChannelId = "dial",
+                    Direction = ChannelDirection.Client,
+                    Endpoints = [new EndpointDescriptor { Host = "127.0.0.1", Port = peer.Port }],
+                    Retry = new RetryOptions { InitialMs = 100, MaxMs = 500, Jitter = 0 }
+                },
+                new ChannelDescriptor
+                {
+                    ChannelId = "listen",
+                    Direction = ChannelDirection.Server,
+                    Host = "127.0.0.1",
+                    Port = occupied.Port
+                }
+            ]
+        });
+
+        Assert.False(start.Succeeded);
+        Assert.Contains(start.Issues, i => i.Code == "channel_bind_failed");
+        Assert.Equal(RunState.Created, session.State);
+
+        // 客户端通道不应残留：既没登记，也不该继续拨号。
+        Assert.Empty(session.ChannelIds);
+        Assert.Equal(LinkState.Stopped, session.GetChannelState("dial"));
+
+        var dialCount = peer.Connections;
+        await Task.Delay(600);
+        Assert.Equal(dialCount, peer.Connections);
+    }
 }

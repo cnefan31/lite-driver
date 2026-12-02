@@ -151,7 +151,14 @@ public sealed class Session : IAsyncDisposable, IDisposable
             }
             catch (Exception ex) when (ex is System.Net.Sockets.SocketException or InvalidOperationException or ArgumentException)
             {
+                // 两条通道都要释放：客户端通道此时已创建但尚未登记进 _clients，
+                // 只释放服务端会把它漏掉，留下无人引用的后台任务与 socket。
                 foreach (var staged in stagedServers)
+                {
+                    await staged.DisposeAsync().ConfigureAwait(false);
+                }
+
+                foreach (var staged in stagedClients)
                 {
                     await staged.DisposeAsync().ConfigureAwait(false);
                 }
@@ -205,6 +212,22 @@ public sealed class Session : IAsyncDisposable, IDisposable
     }
 
     /// <summary>
+    /// 定位可写通道。<paramref name="error"/> 为 <c>null</c> 表示成功；
+    /// 否则给出区分「不存在」与「存在但只读」的错误码。
+    /// </summary>
+    private ClientChannel? ResolveWritable(string channelId, out string? error)
+    {
+        if (_clients.TryGetValue(channelId, out var client))
+        {
+            error = null;
+            return client;
+        }
+
+        error = _servers.ContainsKey(channelId) ? "channel-not-writable" : "channel-not-found";
+        return null;
+    }
+
+    /// <summary>
     /// 沿默认写通道发一条业务消息：先用本会话的 codec 编码，再分帧写出。
     /// 多通道时可用 <see cref="SendMessageAsync(string, PayloadMessage, CancellationToken)"/> 指定通道。
     /// </summary>
@@ -227,13 +250,10 @@ public sealed class Session : IAsyncDisposable, IDisposable
         PayloadMessage message,
         CancellationToken cancellationToken = default)
     {
-        if (!_clients.TryGetValue(channelId, out var client))
-        {
-            return ValueTask.FromResult(SendResult.Fail(
-                _servers.ContainsKey(channelId) ? "channel-not-writable" : "channel-not-found"));
-        }
-
-        return client.SendMessageAsync(message, cancellationToken);
+        var client = ResolveWritable(channelId, out var error);
+        return client is null
+            ? ValueTask.FromResult(SendResult.Fail(error!))
+            : client.SendMessageAsync(message, cancellationToken);
     }
 
     /// <summary>沿默认写通道发一帧原始载荷（不经 codec）。</summary>
@@ -256,9 +276,10 @@ public sealed class Session : IAsyncDisposable, IDisposable
         ReadOnlyMemory<byte> payload,
         CancellationToken cancellationToken = default)
     {
-        if (!_clients.TryGetValue(channelId, out var client))
+        var client = ResolveWritable(channelId, out var error);
+        if (client is null)
         {
-            return SendResult.Fail(_servers.ContainsKey(channelId) ? "channel-not-writable" : "channel-not-found");
+            return SendResult.Fail(error!);
         }
 
         try
@@ -298,16 +319,10 @@ public sealed class Session : IAsyncDisposable, IDisposable
         TimeSpan? timeout = null,
         CancellationToken cancellationToken = default)
     {
-        if (!_clients.TryGetValue(channelId, out var client))
-        {
-            return ValueTask.FromResult(CommandResult.None(
-                CommandDisposition.NotSent,
-                _servers.ContainsKey(channelId) ? "channel-not-writable" : "channel-not-found",
-                default,
-                0));
-        }
-
-        return client.ExchangeAsync(request, timeout, cancellationToken);
+        var client = ResolveWritable(channelId, out var error);
+        return client is null
+            ? ValueTask.FromResult(CommandResult.None(CommandDisposition.NotSent, error, default, 0))
+            : client.ExchangeAsync(request, timeout, cancellationToken);
     }
 
     /// <summary>
@@ -335,16 +350,10 @@ public sealed class Session : IAsyncDisposable, IDisposable
         TimeSpan? timeout = null,
         CancellationToken cancellationToken = default)
     {
-        if (!_clients.TryGetValue(channelId, out var client))
-        {
-            return ValueTask.FromResult(CommandResult.None(
-                CommandDisposition.NotSent,
-                _servers.ContainsKey(channelId) ? "channel-not-writable" : "channel-not-found",
-                default,
-                0));
-        }
-
-        return client.ExchangeMessageAsync(message, timeout, cancellationToken);
+        var client = ResolveWritable(channelId, out var error);
+        return client is null
+            ? ValueTask.FromResult(CommandResult.None(CommandDisposition.NotSent, error, default, 0))
+            : client.ExchangeMessageAsync(message, timeout, cancellationToken);
     }
 
     /// <summary>

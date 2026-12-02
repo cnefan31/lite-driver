@@ -59,13 +59,6 @@ public enum CommandDisposition
     BackpressureRejected
 }
 
-/// <summary>心跳探测结果。</summary>
-public enum SessionProbeResult
-{
-    Alive,
-    Dead
-}
-
 /// <summary>应用层对响应帧的分类。</summary>
 public enum ResponseClassification
 {

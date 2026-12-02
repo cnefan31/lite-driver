@@ -147,7 +147,7 @@ public sealed class SessionCatalog
         // 先冻结一次，确保 Set 内所有 Session 共用同一份不可变注册表。
         _kinds.Freeze();
         _codecs.Freeze();
-        return new Configuration.SessionSet { BuildSession = BuildUnfrozen };
+        return new Configuration.SessionSet { BuildSession = BuildWithFrozenRegistry };
     }
 
     /// <summary>
@@ -172,11 +172,11 @@ public sealed class SessionCatalog
     {
         _kinds.Freeze();
         _codecs.Freeze();
-        return BuildUnfrozen();
+        return BuildWithFrozenRegistry();
     }
 
     /// <summary>注册表已冻结的前提下直接造 Session。</summary>
-    private Session BuildUnfrozen() =>
+    private Session BuildWithFrozenRegistry() =>
         new(this, _time, _transport, _resolver, _chaos, _observer, _handler);
 
     internal string? ValidateKindSettings(string kindId, ReadOnlyMemory<byte> settings) =>
