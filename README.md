@@ -238,6 +238,37 @@ await session.SendMessageAsync(PayloadMessage.From(new TextMessage("setpoint=42"
 
 细节见 [docs/API.md](./docs/API.md)。
 
+## 常见帧格式零代码可用
+
+五种常见分帧方式已内置，注册一次即可**完全靠配置**使用，不必写协议类：
+
+```csharp
+var catalog = new SessionCatalog().UseBuiltInKinds();
+```
+
+```json
+{
+  "sessionId": "plc-1",
+  "kindId": "length-prefix",
+  "kindSettings": { "prefixBytes": 2, "bigEndian": true },
+  "channels": [
+    { "channelId": "dial", "direction": "Client",
+      "endpoints": [ { "host": "10.0.0.5", "port": 502 } ] }
+  ]
+}
+```
+
+| kindId | 用途 | 主要配置键 |
+| --- | --- | --- |
+| `length-prefix` | 长度前缀 | `prefixBytes`、`bigEndian`、`lengthIncludesHeader` |
+| `terminator` | 终止符（如 CRLF） | `terminator`、`includeTerminator` |
+| `fixed-length` | 固定长度 | `frameLength` |
+| `passthrough` | 原样透传 | 无 |
+| `delimited` | 起止标记 | `start`、`end` |
+
+未写出的字段取默认值（反序列化后自动回填），`kindSettings` 的键是白名单，
+写错在配置校验阶段就被拒。自定义帧格式仍可实现 `IDeviceKind` 注册。
+
 ## 命令结果语义
 
 | Disposition | 含义 | 可否自动重试 |

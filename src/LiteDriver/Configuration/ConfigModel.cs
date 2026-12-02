@@ -11,7 +11,7 @@ namespace LiteDriver.Configuration;
 /// Session 自己维护这些连接，Session 之间互不影响。
 /// </para>
 /// </summary>
-public sealed class SessionDescriptor
+public sealed class SessionDescriptor : IJsonOnDeserialized
 {
     /// <summary>会话标识，用于日志与诊断，不参与任何全局注册。</summary>
     public string SessionId { get; init; } = "";
@@ -38,21 +38,31 @@ public sealed class SessionDescriptor
     /// <see cref="ChannelDescriptor.Direction"/> 决定，可自由组合：
     /// 全客户端、全服务端、客户端发送加服务端接收，都只是配置差异。
     /// </summary>
-    public ChannelDescriptor[] Channels { get; init; } = [];
+    public ChannelDescriptor[] Channels { get; set; } = [];
 
     /// <summary>
     /// 默认写通道。为空时自动取第一个客户端通道；只有一个可写通道时无需关心。
     /// </summary>
-    public string? DefaultWriteChannelId { get; init; }
-
-    /// <summary>本会话自己的资源上限。Session 之间不共享任何上限。</summary>
-    public SessionLimits Limits { get; init; } = new();
+    public string? DefaultWriteChannelId { get; set; }
 
     /// <summary>应用层握手参数。</summary>
-    public HandshakeOptions Handshake { get; init; } = new();
+    public HandshakeOptions Handshake { get; set; } = new();
 
     /// <summary>应用层心跳参数。协议无心跳实现时应保持关闭。</summary>
-    public HeartbeatOptions Heartbeat { get; init; } = new();
+    public HeartbeatOptions Heartbeat { get; set; } = new();
+
+    /// <summary>本会话资源上限。</summary>
+    /// <remarks>JSON 中省略时保持类内初始值，避免上限被清零后全部校验失败。</remarks>
+    public SessionLimits Limits { get; set; } = new();
+
+    void IJsonOnDeserialized.OnDeserialized()
+    {
+        // 子对象在 JSON 中整体缺失时会是 null，补回默认实例。
+        Channels ??= [];
+        Handshake ??= new HandshakeOptions();
+        Heartbeat ??= new HeartbeatOptions();
+        Limits ??= new SessionLimits();
+    }
 }
 
 /// <summary>
@@ -75,7 +85,7 @@ public enum ChannelDirection
 /// 由操作系统 bind 直接报错，本库不预先登记。
 /// </para>
 /// </summary>
-public sealed class ChannelDescriptor
+public sealed class ChannelDescriptor : IJsonOnDeserialized
 {
     /// <summary>通道标识，在所属 Session 内唯一。</summary>
     public string ChannelId { get; init; } = "";
@@ -86,10 +96,10 @@ public sealed class ChannelDescriptor
     // ---- Client 方向 ----
 
     /// <summary>按顺序尝试的端点列表（仅 Client 方向）。</summary>
-    public EndpointDescriptor[] Endpoints { get; init; } = [];
+    public EndpointDescriptor[] Endpoints { get; set; } = [];
 
     /// <summary>重连退避参数（仅 Client 方向）。</summary>
-    public RetryOptions Retry { get; init; } = new();
+    public RetryOptions Retry { get; set; } = new();
 
     // ---- Server 方向 ----
 
@@ -100,7 +110,7 @@ public sealed class ChannelDescriptor
     public int Port { get; init; }
 
     /// <summary>listen backlog（仅 Server 方向）。</summary>
-    public int Backlog { get; init; } = 32;
+    public int Backlog { get; set; } = 32;
 
     /// <summary>
     /// 连接接入模式（仅 Server 方向）。默认 <see cref="ListenerSessionMode.Replace"/>：
@@ -109,7 +119,28 @@ public sealed class ChannelDescriptor
     public ListenerSessionMode AcceptMode { get; init; } = ListenerSessionMode.Replace;
 
     /// <summary>允许多连接时的上限（仅 <see cref="ListenerSessionMode.Multi"/>）。</summary>
-    public int MaxConnections { get; init; } = 64;
+    public int MaxConnections { get; set; } = 64;
+
+    /// <summary>
+    /// 把回归成 <c>default</c> 的缺省值补回来。
+    /// <see cref="RetryOptions"/> 等子对象若在 JSON 中整体缺失会是 <c>null</c>，也在此补上。
+    /// </summary>
+    void IJsonOnDeserialized.OnDeserialized()
+    {
+        if (Backlog == 0)
+        {
+            Backlog = 32;
+        }
+
+        if (MaxConnections == 0)
+        {
+            MaxConnections = 64;
+        }
+
+        // 子对象在 JSON 中整体缺失时会是 null，补回默认实例。
+        Endpoints ??= [];
+        Retry ??= new RetryOptions();
+    }
 }
 
 /// <summary>拨号端点。</summary>
@@ -126,48 +157,108 @@ public sealed class EndpointDescriptor
     public int SettleMs { get; init; }
 }
 
-/// <summary>重连退避参数。</summary>
-public sealed class RetryOptions
+/// <summary>
+/// 重连退避参数。
+/// <para>
+/// 所有属性都带类内初始值，但 System.Text.Json 用参数化构造器反序列化时，
+/// JSON 里没出现的属性会取 <c>default</c> 而不是类内初始值。因此实现
+/// <see cref="IJsonOnDeserialized"/> 在反序列化后把缺失项补回默认值——
+/// 否则"只写想改的字段"这种最自然的配置写法会静默把其余项清零。
+/// </para>
+/// </summary>
+public sealed class RetryOptions : IJsonOnDeserialized
 {
     /// <summary>首次退避时长。</summary>
-    public int InitialMs { get; init; } = 500;
+    public int InitialMs { get; set; } = 500;
 
     /// <summary>退避上限。</summary>
-    public int MaxMs { get; init; } = 30_000;
+    public int MaxMs { get; set; } = 30_000;
 
     /// <summary>抖动比例，0 到 1。</summary>
-    public double Jitter { get; init; } = 0.2;
+    public double Jitter { get; set; } = 0.2;
 
     /// <summary>单次拨号超时。</summary>
-    public int ConnectTimeoutMs { get; init; } = 3_000;
+    public int ConnectTimeoutMs { get; set; } = 3_000;
 
     /// <summary>单端点失败后的冷却时长，冷却期内优先使用其他端点。</summary>
-    public int EndpointCooldownMs { get; init; }
+    public int EndpointCooldownMs { get; set; }
+
+    void IJsonOnDeserialized.OnDeserialized()
+    {
+        // 用 default 判定「JSON 里没写」，再回填类内初始值。
+        if (InitialMs == 0)
+        {
+            InitialMs = 500;
+        }
+
+        if (MaxMs == 0)
+        {
+            MaxMs = 30_000;
+        }
+
+        if (Jitter == 0)
+        {
+            Jitter = 0.2;
+        }
+
+        if (ConnectTimeoutMs == 0)
+        {
+            ConnectTimeoutMs = 3_000;
+        }
+    }
 }
 
 /// <summary>应用层心跳参数。协议无心跳时应当关闭。</summary>
-public sealed class HeartbeatOptions
+public sealed class HeartbeatOptions : IJsonOnDeserialized
 {
-    public bool Enabled { get; init; }
+    public bool Enabled { get; set; }
 
     /// <summary>探测间隔。</summary>
-    public int IntervalMs { get; init; } = 5_000;
+    public int IntervalMs { get; set; } = 5_000;
 
     /// <summary>连续多少次未回应判定链路失效。</summary>
-    public int Misses { get; init; } = 3;
+    public int Misses { get; set; } = 3;
 
     /// <summary>整体静默上限（入站与探测帧均无）；0 表示不限制。</summary>
-    public int SilentMs { get; init; } = 20_000;
+    public int SilentMs { get; set; } = 20_000;
 
     /// <summary>单次探测等待回应的超时。</summary>
-    public int ResponseTimeoutMs { get; init; } = 2_000;
+    public int ResponseTimeoutMs { get; set; } = 2_000;
+
+    void IJsonOnDeserialized.OnDeserialized()
+    {
+        if (IntervalMs == 0)
+        {
+            IntervalMs = 5_000;
+        }
+
+        if (Misses == 0)
+        {
+            Misses = 3;
+        }
+
+        // SilentMs = 0 本身是合法的「不限制」，但 JSON 里完全没写时也该是默认值。
+        // 用 0 无法区分「显式写 0」与「没写」，故非对象场景由外层补默认。
+        if (ResponseTimeoutMs == 0)
+        {
+            ResponseTimeoutMs = 2_000;
+        }
+    }
 }
 
 /// <summary>应用握手参数。</summary>
-public sealed class HandshakeOptions
+public sealed class HandshakeOptions : IJsonOnDeserialized
 {
     /// <summary>握手整体超时。</summary>
-    public int TimeoutMs { get; init; } = 3_000;
+    public int TimeoutMs { get; set; } = 3_000;
+
+    void IJsonOnDeserialized.OnDeserialized()
+    {
+        if (TimeoutMs == 0)
+        {
+            TimeoutMs = 3_000;
+        }
+    }
 }
 
 /// <summary>Server 通道的连接接入模式。</summary>

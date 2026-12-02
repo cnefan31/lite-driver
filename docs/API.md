@@ -62,6 +62,41 @@ await using var session = catalog.Build();
 
 启动失败时 Session 回到 `Created`，不留下半启动资源。
 
+### 内置协议种类（完全可配置）
+
+`UseBuiltInKinds()` 一次性注册全部内置种类，**常见帧格式不用写任何代码**，只靠 `kindSettings` 配置：
+
+```csharp
+var catalog = new SessionCatalog().UseBuiltInKinds();
+```
+
+| kindId | kindSettings 键 | 缺省 | 说明 |
+| --- | --- | --- | --- |
+| `length-prefix` | `prefixBytes` / `bigEndian` / `lengthIncludesHeader` | `2` / `true` / `false` | 前缀字节数只支持 1、2、4 |
+| `terminator` | `terminator` / `includeTerminator` | `"0d0a"` / `false` | 终止符十六进制，1..8 字节 |
+| `fixed-length` | `frameLength` | `64` | 每帧固定字节数 |
+| `passthrough` | 无 | — | 每次读取即一帧 |
+| `delimited` | `start` / `end` | — | 起止标记，至少配一个 |
+
+```json
+{
+  "sessionId": "plc-1",
+  "kindId": "length-prefix",
+  "kindSettings": { "prefixBytes": 2, "bigEndian": true },
+  "channels": [
+    { "channelId": "dial", "direction": "Client",
+      "endpoints": [ { "host": "10.0.0.5", "port": 502 } ] }
+  ]
+}
+```
+
+> **未写出的字段保持默认值**。配置类型实现了 `IJsonOnDeserialized`，反序列化后把
+> JSON 未出现的属性补回类内默认值；子对象整体省略时也会补上默认实例。
+> 因此「只写想改的字段」是安全的，不会被清零。
+>
+> `kindSettings` 的键是**白名单**：未知键、类型不符、取值越界都在配置校验阶段被拒
+> （`kind_settings_invalid`），不会运行到一半才暴露。
+
 ### 模型契约
 
 | 契约 | 说明 |

@@ -54,6 +54,24 @@ public sealed class SessionCatalog
     }
 
     /// <summary>
+    /// 一次性注册全部内置协议种类，让常见帧格式**完全靠配置**使用，无需写代码。
+    /// <para>
+    /// 注册的键：<c>length-prefix</c>、<c>terminator</c>、<c>fixed-length</c>、
+    /// <c>passthrough</c>、<c>delimited</c>。各自的 <c>kindSettings</c> 键见
+    /// <see cref="Protocol.LengthPrefixKind"/> 等类型。
+    /// </para>
+    /// </summary>
+    public SessionCatalog UseBuiltInKinds()
+    {
+        RegisterKind("length-prefix", static ctx => new LengthPrefixKind(ctx), LengthPrefixKind.ValidateSettings);
+        RegisterKind("terminator", static ctx => new TerminatorKind(ctx), TerminatorKind.ValidateSettings);
+        RegisterKind("fixed-length", static ctx => new FixedLengthKind(ctx), FixedLengthKind.ValidateSettings);
+        RegisterKind("passthrough", static ctx => new PassthroughKind(ctx));
+        RegisterKind("delimited", static ctx => new DelimitedKind(ctx), DelimitedKind.ValidateSettings);
+        return this;
+    }
+
+    /// <summary>
     /// 注册载荷编解码器。<paramref name="codecId"/> 是配置里的稳定键，不是 CLR 类型名。
     /// </summary>
     public SessionCatalog RegisterCodec(

@@ -113,6 +113,9 @@ public static class KindSettingsReader
         }
     }
 
+    /// <summary>把 <c>kindSettings</c> 包成只读取值器，便于种类实现按固定键读参数。</summary>
+    public static KindSettingsValues Read(JsonElement? settings) => new(settings);
+
     /// <summary>从 <c>kindSettings</c> 中读取一个可选整数。</summary>
     public static int OptionalInt(ReadOnlySpan<byte> settings, string property, int fallback)
     {
@@ -137,5 +140,149 @@ public static class KindSettingsReader
         }
 
         return fallback;
+    }
+}
+
+/// <summary>
+/// <c>kindSettings</c> 的只读取值器。所有取值方法在键缺失或类型不符时返回调用方给的缺省值，
+/// 严格校验由 <see cref="KindSettingsRules"/> 在配置阶段完成。
+/// </summary>
+public readonly struct KindSettingsValues
+{
+    private readonly JsonElement? _settings;
+
+    internal KindSettingsValues(JsonElement? settings) => _settings = settings;
+
+    private bool TryGet(string property, out JsonElement element)
+    {
+        element = default;
+        return _settings is { ValueKind: JsonValueKind.Object } root &&
+               root.TryGetProperty(property, out element);
+    }
+
+    /// <summary>读取整数，缺失或类型不符时返回 <paramref name="fallback"/>。</summary>
+    public int GetInt(string property, int fallback) =>
+        TryGet(property, out var e) && e.TryGetInt32(out var v) ? v : fallback;
+
+    /// <summary>读取布尔，缺失或类型不符时返回 <paramref name="fallback"/>。</summary>
+    public bool GetBool(string property, bool fallback) =>
+        TryGet(property, out var e) && e.ValueKind is JsonValueKind.True or JsonValueKind.False
+            ? e.GetBoolean()
+            : fallback;
+
+    /// <summary>读取字符串，缺失或类型不符时返回 <paramref name="fallback"/>。</summary>
+    public string GetString(string property, string fallback) =>
+        TryGet(property, out var e) && e.ValueKind == JsonValueKind.String
+            ? e.GetString() ?? fallback
+            : fallback;
+}
+
+/// <summary>
+/// 内置种类共用的 <c>kindSettings</c> 校验规则：只允许声明的键，类型与取值范围按声明检查，
+/// 未知键一律拒绝，避免配置写错却静默生效。
+/// </summary>
+public static class KindSettingsRules
+{
+    /// <summary>一次校验可声明的键集合。</summary>
+    public sealed class Builder
+    {
+        private readonly Dictionary<string, Func<JsonElement, string?>> _rules = new(StringComparer.Ordinal);
+
+        /// <summary>允许一个整数键，并限定取值集合。</summary>
+        public Builder AllowInt(string property, IReadOnlyCollection<int> allowed)
+        {
+            _rules[property] = e =>
+                e.ValueKind != JsonValueKind.Number || !e.TryGetInt32(out var v)
+                    ? $"{property} 必须是整数"
+                    : allowed.Contains(v) ? null : $"{property} 只支持 {string.Join("、", allowed)}";
+            return this;
+        }
+
+        /// <summary>允许一个正整数键。</summary>
+        public Builder AllowPositiveInt(string property)
+        {
+            _rules[property] = e =>
+                e.ValueKind != JsonValueKind.Number || !e.TryGetInt32(out var v)
+                    ? $"{property} 必须是整数"
+                    : v > 0 ? null : $"{property} 必须为正";
+            return this;
+        }
+
+        /// <summary>允许一个布尔键。</summary>
+        public Builder AllowBool(string property)
+        {
+            _rules[property] = e =>
+                e.ValueKind is JsonValueKind.True or JsonValueKind.False
+                    ? null
+                    : $"{property} 必须是 true 或 false";
+            return this;
+        }
+
+        /// <summary>允许一个十六进制字符串键（用于标记与终止符）。</summary>
+        public Builder AllowHex(string property)
+        {
+            _rules[property] = e =>
+            {
+                if (e.ValueKind != JsonValueKind.String)
+                {
+                    return $"{property} 必须是十六进制字符串";
+                }
+
+                return HexMarker.TryParse(e.GetString(), out var bytes, out var error)
+                    ? bytes.Length is >= 1 and <= 8 ? null : $"{property} 长度必须在 1..8 字节"
+                    : $"{property} 非法：{error}";
+            };
+            return this;
+        }
+
+        internal Dictionary<string, Func<JsonElement, string?>> Rules => _rules;
+    }
+
+    /// <summary>
+    /// 按声明的规则校验 <c>kindSettings</c>。<paramref name="configure"/> 里声明允许的键；
+    /// 空 settings 视为全部使用缺省值，合法。
+    /// </summary>
+    public static string? Validate(ReadOnlySpan<byte> settings, Func<Builder, Builder> configure)
+    {
+        var rules = configure(new Builder()).Rules;
+
+        if (settings.IsEmpty)
+        {
+            return null;
+        }
+
+        JsonDocument document;
+        try
+        {
+            document = JsonDocument.Parse(settings.ToArray());
+        }
+        catch (JsonException ex)
+        {
+            return "kindSettings 不是合法 JSON：" + ex.Message;
+        }
+
+        using (document)
+        {
+            var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                return "kindSettings 必须是 JSON 对象";
+            }
+
+            foreach (var property in root.EnumerateObject())
+            {
+                if (!rules.TryGetValue(property.Name, out var rule))
+                {
+                    return $"未知配置键 '{property.Name}'；只允许 {string.Join("、", rules.Keys)}";
+                }
+
+                if (rule(property.Value) is { } error)
+                {
+                    return error;
+                }
+            }
+
+            return null;
+        }
     }
 }
