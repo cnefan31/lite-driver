@@ -405,4 +405,104 @@ public sealed class ConfigurableKindTests
         var expected = new[] { "delimited", "fixed-length", "length-prefix", "passthrough", "terminator" };
         Assert.Equal(expected, catalog.KindKeys.OrderBy(k => k, StringComparer.Ordinal).ToArray());
     }
+
+    [Fact]
+    public async Task Should_StartMultipleSessionsFromOneJsonFile()
+    {
+        // 一份配置描述多台设备：两个独立 Session，各自一个服务端通道。
+        const string json = """
+        {
+          "sessions": [
+            { "sessionId": "dev-a", "kindId": "passthrough",
+              "channels": [ { "channelId": "listen", "direction": "Server", "host": "127.0.0.1", "port": 0 } ] },
+            { "sessionId": "dev-b", "kindId": "passthrough",
+              "channels": [ { "channelId": "listen", "direction": "Server", "host": "127.0.0.1", "port": 0 } ] }
+          ]
+        }
+        """;
+
+        var catalog = new SessionCatalog().UseBuiltInKinds();
+        var (set, report) = await catalog.StartFromJsonAsync(json);
+
+        await using (set)
+        {
+            Assert.True(report.AllSucceeded, report.Describe());
+            Assert.Equal(["dev-a", "dev-b"], set.SessionIds);
+
+            // 两个 Session 各自绑到不同端口，互不影响。
+            var portA = set["dev-a"].GetBoundPort("listen");
+            var portB = set["dev-b"].GetBoundPort("listen");
+            Assert.True(portA > 0 && portB > 0);
+            Assert.NotEqual(portA, portB);
+        }
+    }
+
+    [Fact]
+    public async Task Should_KeepOtherSessionsRunningWhenOneFailsToStart()
+    {
+        // 单个 Session 配置非法不影响其它：这是「无全局仲裁」的部署形态验证。
+        const string json = """
+        {
+          "sessions": [
+            { "sessionId": "good", "kindId": "passthrough",
+              "channels": [ { "channelId": "listen", "direction": "Server", "host": "127.0.0.1", "port": 0 } ] },
+            { "sessionId": "bad", "kindId": "not-registered",
+              "channels": [ { "channelId": "listen", "direction": "Server", "host": "127.0.0.1", "port": 0 } ] }
+          ]
+        }
+        """;
+
+        var catalog = new SessionCatalog().UseBuiltInKinds();
+        var (set, report) = await catalog.StartFromJsonAsync(json);
+
+        await using (set)
+        {
+            Assert.False(report.AllSucceeded);
+            Assert.Equal(["good"], report.Started.ToArray());
+            Assert.Single(report.Failed);
+            Assert.Equal("bad", report.Failed[0].SessionId);
+            Assert.Contains(report.Failed[0].Issues, i => i.Code == "kind_unknown");
+
+            // 健康的那个仍在运行。
+            Assert.Equal(RunState.Running, set["good"].State);
+            Assert.True(set["good"].GetBoundPort("listen") > 0);
+            Assert.False(set.TryGet("bad", out _));
+        }
+    }
+
+    [Fact]
+    public async Task Should_ReadWholeConfigFromFile()
+    {
+        // 从真实文件加载，验证文件路径这条链路。
+        const string json = """
+        {
+          "sessions": [
+            { "sessionId": "from-file", "kindId": "terminator",
+              "kindSettings": { "terminator": "0a" },
+              "channels": [ { "channelId": "listen", "direction": "Server", "host": "127.0.0.1", "port": 0 } ] }
+          ]
+        }
+        """;
+
+        var path = Path.Combine(Path.GetTempPath(), $"litedriver-{Guid.NewGuid():N}.json");
+        await File.WriteAllTextAsync(path, json);
+
+        try
+        {
+            var file = await SessionFileConfig.LoadAsync(path);
+            Assert.Single(file.Sessions);
+            Assert.Equal("from-file", file.Sessions[0].SessionId);
+            Assert.Equal("terminator", file.Sessions[0].KindId);
+
+            var catalog = new SessionCatalog().UseBuiltInKinds();
+            await using var session = catalog.Build();
+            var result = await session.StartAsync(file.Sessions[0]);
+            Assert.True(result.Succeeded, result.Describe());
+            Assert.True(session.GetBoundPort("listen") > 0);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
 }

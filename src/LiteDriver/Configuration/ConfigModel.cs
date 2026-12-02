@@ -275,6 +275,7 @@ public enum ListenerSessionMode
 [JsonSourceGenerationOptions(
     PropertyNameCaseInsensitive = true,
     UseStringEnumConverter = true)]
+[JsonSerializable(typeof(SessionFileConfig))]
 [JsonSerializable(typeof(SessionDescriptor))]
 [JsonSerializable(typeof(ChannelDescriptor))]
 [JsonSerializable(typeof(EndpointDescriptor))]

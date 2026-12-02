@@ -135,6 +135,36 @@ public sealed class SessionCatalog
     }
 
     /// <summary>
+    /// 一次构建多个 Session 的集合。用法与单个 Session 相同，
+    /// 只是这批 Session 共享同一份协议与编解码器注册结果。
+    /// <para>
+    /// 返回的 <see cref="Configuration.SessionSet"/> 不做任何跨 Session 协调：
+    /// 只负责「一起启动、一起释放」，单个失败不影响其余。
+    /// </para>
+    /// </summary>
+    public Configuration.SessionSet BuildSet()
+    {
+        // 先冻结一次，确保 Set 内所有 Session 共用同一份不可变注册表。
+        _kinds.Freeze();
+        _codecs.Freeze();
+        return new Configuration.SessionSet { BuildSession = BuildUnfrozen };
+    }
+
+    /// <summary>
+    /// 直接从配置启动一组 Session：解析 JSON → 逐个校验并启动 → 返回集合。
+    /// 单个 Session 失败不影响其余，失败项在报告的 <c>Failed</c> 里。
+    /// </summary>
+    public async ValueTask<(Configuration.SessionSet Set, Configuration.SessionSetStartReport Report)> StartFromJsonAsync(
+        string json,
+        CancellationToken cancellationToken = default)
+    {
+        var file = Configuration.SessionFileConfig.Parse(json);
+        var set = BuildSet();
+        var report = await set.StartAllAsync(file.Sessions, cancellationToken).ConfigureAwait(false);
+        return (set, report);
+    }
+
+    /// <summary>
     /// 构建一个 Session 并冻结注册表。每个 Session 独立一份注册结果，
     /// 构建后再注册会抛异常——保证 NativeAOT 下全部实现编译期可达。
     /// </summary>
@@ -142,8 +172,12 @@ public sealed class SessionCatalog
     {
         _kinds.Freeze();
         _codecs.Freeze();
-        return new Session(this, _time, _transport, _resolver, _chaos, _observer, _handler);
+        return BuildUnfrozen();
     }
+
+    /// <summary>注册表已冻结的前提下直接造 Session。</summary>
+    private Session BuildUnfrozen() =>
+        new(this, _time, _transport, _resolver, _chaos, _observer, _handler);
 
     internal string? ValidateKindSettings(string kindId, ReadOnlyMemory<byte> settings) =>
         _kinds.ValidateSettings(kindId, settings);

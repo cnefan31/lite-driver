@@ -269,6 +269,26 @@ var catalog = new SessionCatalog().UseBuiltInKinds();
 未写出的字段取默认值（反序列化后自动回填），`kindSettings` 的键是白名单，
 写错在配置校验阶段就被拒。自定义帧格式仍可实现 `IDeviceKind` 注册。
 
+一份文件可描述多台设备，每个 Session 独立：
+
+```csharp
+var (set, report) = await catalog.StartFromJsonAsync(json);
+```
+
+```json
+{
+  "sessions": [
+    { "sessionId": "plc-1", "kindId": "length-prefix",
+      "channels": [ { "channelId": "dial", "direction": "Client",
+                      "endpoints": [ { "host": "10.0.0.5", "port": 502 } ] } ] },
+    { "sessionId": "plc-2", "kindId": "terminator",
+      "channels": [ { "channelId": "listen", "direction": "Server", "port": 0 } ] }
+  ]
+}
+```
+
+某个 Session 配错或端口被占，只记录进报告，其余照常启动。
+
 ## 命令结果语义
 
 | Disposition | 含义 | 可否自动重试 |

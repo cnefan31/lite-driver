@@ -74,6 +74,14 @@ public static class Program
         // ---- 发送：走默认写通道 ----
         var sent = await session.SendMessageAsync(PayloadMessage.From(new TextMessage("setpoint=42")));
         Check(sent.Written, "通过 Session 下发命令：" + (sent.ErrorCode ?? "ok"));
+
+        // 写队列返回"已写出"不等于对端已处理完，必须等对端确认收到。
+        var commandDeadline = DateTime.UtcNow.AddSeconds(10);
+        while (DateTime.UtcNow < commandDeadline && device.ReceivedCommands == 0)
+        {
+            await Task.Delay(20);
+        }
+
         Check(device.ReceivedCommands == 1, "设备侧收到 1 条命令");
 
         // ---- 接收：设备主动上报，由 Session 回调推给业务 ----

@@ -97,6 +97,47 @@ var catalog = new SessionCatalog().UseBuiltInKinds();
 > `kindSettings` 的键是**白名单**：未知键、类型不符、取值越界都在配置校验阶段被拒
 > （`kind_settings_invalid`），不会运行到一半才暴露。
 
+### 多 Session 配置文件
+
+一份配置描述多台设备，每个 Session 相互独立：
+
+```json
+{
+  "sessions": [
+    { "sessionId": "plc-1", "kindId": "length-prefix",
+      "kindSettings": { "prefixBytes": 2 },
+      "channels": [ { "channelId": "dial", "direction": "Client",
+                      "endpoints": [ { "host": "10.0.0.5", "port": 502 } ] } ] },
+    { "sessionId": "plc-2", "kindId": "terminator",
+      "kindSettings": { "terminator": "0a" },
+      "channels": [ { "channelId": "listen", "direction": "Server", "port": 0 } ] }
+  ]
+}
+```
+
+```csharp
+var catalog = new SessionCatalog().UseBuiltInKinds();
+
+// 方式一：解析成对象，逐个手工启动
+var file = await SessionFileConfig.LoadAsync("sessions.json");
+foreach (var descriptor in file.Sessions)
+{
+    var session = catalog.Build();
+    await session.StartAsync(descriptor);
+}
+
+// 方式二：一步启动整批，拿到集合与逐项报告
+var (set, report) = await catalog.StartFromJsonAsync(json);
+await using (set)
+{
+    if (!report.AllSucceeded) Console.WriteLine(report.Describe());
+    var plc1 = set["plc-1"];
+}
+```
+
+`SessionSet` 只做「一起启动、一起释放」，**不做**任何跨 Session 协调：
+单个 Session 配置非法或端口被占，只记录进 `report.Failed`，其余照常启动。
+
 ### 模型契约
 
 | 契约 | 说明 |
