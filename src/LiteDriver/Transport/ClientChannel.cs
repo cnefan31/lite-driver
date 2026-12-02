@@ -334,18 +334,20 @@ internal sealed class ClientChannel : IAsyncDisposable
 
         // 参数顺序是 (sessionId, channelId)：客户端连接也要带上通道标识，
         // 否则会话消息拿不到来源通道，回写与其他按通道定位的能力全部失效。
+        // 用命名实参：这里有两个相邻的 string? 参数（sessionId / channelId），
+        // 位置传参一旦顺序写反不会编译失败，只会静默错位。
         var ctx = new ConnectionContext(
-            connectionId,
-            epoch,
-            socket,
-            protocol,
-            _limits,
-            _time,
-            _session.SessionId,
-            _channel.ChannelId,
-            ConnectionDirection.Client,
-            _session.KindId,
-            codec);
+            id: connectionId,
+            epoch: epoch,
+            socket: socket,
+            protocol: protocol,
+            limits: _limits,
+            time: _time,
+            sessionId: _session.SessionId,
+            channelId: _channel.ChannelId,
+            direction: ConnectionDirection.Client,
+            kindId: _session.KindId,
+            codec: codec);
 
         var runner = new ChannelConnection(
             ctx,

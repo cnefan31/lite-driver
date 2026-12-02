@@ -268,18 +268,19 @@ internal sealed class ServerChannel : IAsyncDisposable
             codec = _codecs.Create(_session.CodecId!, codecContext);
         }
 
+        // 用命名实参：sessionId 与 channelId 同为 string?，位置写反不会报错。
         var ctx = new ConnectionContext(
-            connectionId,
-            epoch,
-            accepted,
-            protocol,
-            _limits,
-            _time,
-            _session.SessionId,
-            _channel.ChannelId,
-            ConnectionDirection.Server,
-            _session.KindId,
-            codec);
+            id: connectionId,
+            epoch: epoch,
+            socket: accepted,
+            protocol: protocol,
+            limits: _limits,
+            time: _time,
+            sessionId: _session.SessionId,
+            channelId: _channel.ChannelId,
+            direction: ConnectionDirection.Server,
+            kindId: _session.KindId,
+            codec: codec);
 
         var runner = new ChannelConnection(
             ctx,
