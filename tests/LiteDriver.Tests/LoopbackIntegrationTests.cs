@@ -215,6 +215,120 @@ public sealed class LoopbackIntegrationTests
     }
 
     [Fact]
+    public async Task Listener_DefaultReplaceMode_NewConnectionReplacesOld()
+    {
+        await using var driver = NewDriver();
+
+        await driver.StartAsync(new DriverConfig
+        {
+            Listeners =
+            [
+                // 默认 SessionMode = Replace：不设 MaxSessions 也应只保留一个连接
+                new ListenerDescriptor
+                {
+                    ListenerId = "gw", KindId = "line-lp", Host = "127.0.0.1", Port = 0
+                }
+            ]
+        });
+
+        Assert.True(driver.GetListenerPorts().TryGetValue("gw", out var port));
+        Assert.True(port > 0);
+
+        using var first = new TcpClient();
+        await first.ConnectAsync(IPAddress.Loopback, port);
+        var firstId = await WaitFirstSessionAsync(driver, "gw");
+
+        using var second = new TcpClient();
+        await second.ConnectAsync(IPAddress.Loopback, port);
+
+        // 新连接应当把旧连接顶掉：会话数恒为 1，且换成新的 ConnectionId
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        ConnectionId replacedId = default;
+        while (DateTime.UtcNow < deadline)
+        {
+            var sessions = driver.GetInboundSessions("gw");
+            if (sessions.Count == 1 && sessions[0].ConnectionId != firstId)
+            {
+                replacedId = sessions[0].ConnectionId;
+                break;
+            }
+
+            await Task.Delay(50);
+        }
+
+        Assert.NotEqual(default, replacedId);
+        Assert.Single(driver.GetInboundSessions("gw"));
+
+        // 旧连接应被服务端关闭：对端读到 EOF
+        var stream = first.GetStream();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var buffer = new byte[16];
+        var read = await stream.ReadAsync(buffer, cts.Token);
+        Assert.Equal(0, read);
+    }
+
+    [Fact]
+    public async Task Listener_MultiMode_ShouldKeepSessionsConcurrently()
+    {
+        await using var driver = NewDriver();
+
+        await driver.StartAsync(new DriverConfig
+        {
+            Listeners =
+            [
+                new ListenerDescriptor
+                {
+                    ListenerId = "gw", KindId = "line-lp", Host = "127.0.0.1", Port = 0,
+                    SessionMode = ListenerSessionMode.Multi, MaxSessions = 4
+                }
+            ]
+        });
+
+        Assert.True(driver.GetListenerPorts().TryGetValue("gw", out var port));
+
+        using var a = new TcpClient();
+        await a.ConnectAsync(IPAddress.Loopback, port);
+        await WaitSessionCountAsync(driver, "gw", 1);
+
+        using var b = new TcpClient();
+        await b.ConnectAsync(IPAddress.Loopback, port);
+
+        await WaitSessionCountAsync(driver, "gw", 2);
+        Assert.Equal(2, driver.GetInboundSessions("gw").Count);
+    }
+
+    private static async Task<ConnectionId> WaitFirstSessionAsync(LiteDriver driver, string listenerId)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (DateTime.UtcNow < deadline)
+        {
+            var sessions = driver.GetInboundSessions(listenerId);
+            if (sessions.Count > 0)
+            {
+                return sessions[0].ConnectionId;
+            }
+
+            await Task.Delay(50);
+        }
+
+        return default;
+    }
+
+    private static async Task WaitSessionCountAsync(LiteDriver driver, string listenerId, int expected)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (DateTime.UtcNow < deadline)
+        {
+            if (driver.GetInboundSessions(listenerId).Count >= expected)
+            {
+                return;
+            }
+
+            await Task.Delay(50);
+        }
+    }
+
+    [Fact]
     public async Task InboundListener_ShouldAcceptSessionAndDeliverFrames()
     {
         await using var driver = NewDriver();

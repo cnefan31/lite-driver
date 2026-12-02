@@ -16,7 +16,10 @@ internal enum SessionEndReason
     FrameCacheTimeout,
     HandshakeRejected,
     HandshakeTimeout,
-    ListenerStopped
+    ListenerStopped,
+
+    /// <summary>被同监听端点上的新连接替换（单活动连接模式下）。</summary>
+    Replaced
 }
 
 /// <summary>

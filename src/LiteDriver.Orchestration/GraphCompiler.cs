@@ -465,6 +465,9 @@ public static class GraphCompiler
                         KindId = kindId,
                         Host = host.Length == 0 ? "0.0.0.0" : host,
                         Port = Math.Clamp(node.GetInt("port", 0), 0, 65535),
+                        SessionMode = string.Equals(node.Get("sessionMode"), "multi", StringComparison.Ordinal)
+                            ? ListenerSessionMode.Multi
+                            : ListenerSessionMode.Replace,
                         MaxSessions = Math.Clamp(node.GetInt("maxSessions", 64), 1, 1024),
                         Heartbeat = new HeartbeatOptions { Enabled = node.GetBool("heartbeatEnabled") },
                         CodecId = codecId.Length == 0 ? null : codecId

@@ -32,6 +32,8 @@ public enum DriverEventKind
     SessionAccepted,
     SessionRejected,
     SessionClosed,
+    /// <summary>单活动连接模式下，旧会话被新连接替换。</summary>
+    SessionReplaced,
     RetryScheduled,
     Faulted,
     CleanupTimeout,

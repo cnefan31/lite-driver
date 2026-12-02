@@ -198,7 +198,12 @@ public static class BuiltInNodeTypes
             new NodeField("kindId", "协议", NodeFieldKind.Select, "", "本监听端点使用的帧格式", OptionsSource: "kinds"),
             new NodeField("host", "监听地址", NodeFieldKind.Text, "0.0.0.0"),
             new NodeField("port", "端口", NodeFieldKind.Number, "0", "0 表示由系统分配"),
-            new NodeField("maxSessions", "最大会话", NodeFieldKind.Number, "64"),
+            new NodeField("sessionMode", "会话模式", NodeFieldKind.Select, "replace",
+                "替换：新连接顶掉旧连接；多会话：允许多个连接并存",
+                [new NodeFieldOption("replace", "替换（仅保留一个连接）"),
+                 new NodeFieldOption("multi", "多会话（按上限并存）")]),
+            new NodeField("maxSessions", "最大会话", NodeFieldKind.Number, "64",
+                "仅在「多会话」模式下生效"),
             new NodeField("heartbeatEnabled", "应用层心跳", NodeFieldKind.Bool, "false")
         ];
 

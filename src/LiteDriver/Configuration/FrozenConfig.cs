@@ -57,6 +57,7 @@ internal sealed record FrozenListener(
     string Host,
     int Port,
     int Backlog,
+    ListenerSessionMode SessionMode,
     int MaxSessions,
     FrozenHandshake Handshake,
     FrozenHeartbeat Heartbeat,
@@ -352,7 +353,7 @@ internal sealed class FrozenConfig
             }
 
             var frozen = new FrozenListener(
-                id, kind, host, l.Port, l.Backlog, l.MaxSessions, handshake, heartbeat, CloneElement(l.KindSettings),
+                id, kind, host, l.Port, l.Backlog, l.SessionMode, l.MaxSessions, handshake, heartbeat, CloneElement(l.KindSettings),
                 listenerCodec.Length == 0 ? null : listenerCodec, CloneElement(l.CodecSettings));
             listeners.Add(frozen);
             listenerMap[id] = frozen;

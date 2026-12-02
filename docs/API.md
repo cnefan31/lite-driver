@@ -310,7 +310,9 @@ void OnEvent(in DriverEvent e);
 | `DriverConfig` | `Devices[]`、`Listeners[]` |
 | `DeviceDescriptor` | `DeviceId`、`KindId`、`Endpoints[]`、`Retry`、`Heartbeat`、`Handshake`、`KindSettings` |
 | `EndpointDescriptor` | `Host`、`Port`、`EndpointId`、`SettleMs` |
-| `ListenerDescriptor` | `ListenerId`、`KindId`、`Host`、`Port`、`Backlog`、`MaxSessions`、`Handshake`、`Heartbeat`、`KindSettings` |
+| `ListenerDescriptor` | `ListenerId`、`KindId`、`Host`、`Port`、`Backlog`、`SessionMode`、`MaxSessions`、`Handshake`、`Heartbeat`、`KindSettings` |
+
+> `SessionMode` 默认 `Replace`：同一监听端点只保留一个活动连接，新连接进来会立刻替换旧连接（旧会话以 `SessionEndReason.Replaced` 结束，并发出 `SessionReplaced` 事件）。需要多设备并存时显式设为 `Multi`。
 | `RetryOptions` | `InitialMs`、`MaxMs`、`Jitter`、`ConnectTimeoutMs`、`EndpointCooldownMs` |
 | `HeartbeatOptions` | `Enabled`、`IntervalMs`、`Misses`、`SilentMs`、`ResponseTimeoutMs` |
 | `HandshakeOptions` | `TimeoutMs` |

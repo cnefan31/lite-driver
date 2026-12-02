@@ -150,7 +150,8 @@ builder.RegisterKind("delimited", ctx => new DelimitedKind(ctx), DelimitedKind.V
 | `Host` | `0.0.0.0` | 非空 | `0.0.0.0` 监听全部网卡，测试建议 `127.0.0.1` |
 | `Port` | 必填 | 0..65535，0 表示系统分配 | 测试与容器环境用 0，实际端口用 `GetListenerPorts()` 读取 |
 | `Backlog` | 32 | 1..4096 | listen backlog |
-| `MaxSessions` | 64 | 1..MaxSessionsPerListener | 该端点会话上限，超出显式拒绝 |
+| `SessionMode` | `Replace` | `Replace` / `Multi` | `Replace`：该端点同时只保留一个活动连接，新连接到来立刻顶掉旧连接；`Multi`：允许多会话并发 |
+| `MaxSessions` | 64 | 1..MaxSessionsPerListener | 该端点会话上限，仅在 `Multi` 模式下生效；`Replace` 模式下恒为 1 |
 
 同一 `Host:Port`（非 0）被两个端点占用时，配置校验阶段即报 `listener_port_conflict`。
 

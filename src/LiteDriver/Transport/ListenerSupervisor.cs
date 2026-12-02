@@ -154,10 +154,72 @@ internal sealed class ListenerSupervisor : IAsyncDisposable
         }
     }
 
+    /// <summary>当前模式下允许的并发会话上限。</summary>
+    private int EffectiveMaxSessions =>
+        _config.SessionMode == ListenerSessionMode.Replace ? 1 : _config.MaxSessions;
+
+    /// <summary>
+    /// 单活动连接模式下的替换：把现有会话全部请求停止，并等待其让位。
+    /// 等待有上限，避免旧会话卡死时新连接一直被拒。
+    /// </summary>
+    private async Task ReplaceExistingSessionsAsync()
+    {
+        SessionRunner[] existing;
+        lock (_sessionLock)
+        {
+            if (_sessions.Count == 0)
+            {
+                return;
+            }
+
+            existing = [.. _sessions];
+        }
+
+        foreach (var runner in existing)
+        {
+            runner.RequestStop(SessionEndReason.Replaced);
+            _emit(new DriverEvent
+            {
+                Kind = DriverEventKind.SessionReplaced,
+                Direction = ConnectionDirection.Inbound,
+                ListenerId = _config.ListenerId,
+                Detail = "replaced-by-new-connection",
+                TimestampTicks = _time.GetUtcNow().UtcTicks
+            });
+        }
+
+        // 最多等 ReplaceWaitTimeout 让旧会话退出；超时后不再阻塞新连接，
+        // 旧会话仍会继续完成自身拆除，只是不再阻止新连接被接受。
+        var deadline = _time.GetUtcNow().AddMilliseconds(ReplaceWaitTimeoutMs);
+        while (_time.GetUtcNow() < deadline)
+        {
+            lock (_sessionLock)
+            {
+                if (_sessions.Count == 0)
+                {
+                    return;
+                }
+            }
+
+            await Task.Delay(TimeSpan.FromMilliseconds(ReplacePollMs), _time, _lifetime.Token).ConfigureAwait(false);
+        }
+    }
+
+    private const int ReplaceWaitTimeoutMs = 2000;
+    private const int ReplacePollMs = 5;
+
     private async Task HandleAcceptedAsync(Socket accepted)
     {
+        // 单活动连接模式：新连接到来即替换旧连接。
+        // 必须在计数与会话入表之前完成替换，保证任一时刻最多只有一个活动会话。
+        if (_config.SessionMode == ListenerSessionMode.Replace)
+        {
+            await ReplaceExistingSessionsAsync().ConfigureAwait(false);
+        }
+
         var sessions = Interlocked.Increment(ref _activeSessions);
-        if (sessions > _config.MaxSessions)
+        // Replace 模式下并发数恒为 1，不会触发上限；Multi 模式按配置拒绝
+        if (sessions > EffectiveMaxSessions)
         {
             Interlocked.Decrement(ref _activeSessions);
             RejectSession(accepted, "max-sessions");

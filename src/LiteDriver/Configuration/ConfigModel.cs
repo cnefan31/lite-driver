@@ -101,6 +101,16 @@ public sealed class HandshakeOptions
 }
 
 /// <summary>监听端点配置。</summary>
+/// <summary>监听端点的会话模式。</summary>
+public enum ListenerSessionMode
+{
+    /// <summary>同时只保留一个活动连接；新连接到来即替换旧连接。</summary>
+    Replace,
+
+    /// <summary>允许最多 <see cref="ListenerDescriptor.MaxSessions"/> 个会话并发。</summary>
+    Multi
+}
+
 public sealed class ListenerDescriptor
 {
     public string ListenerId { get; init; } = "";
@@ -115,7 +125,14 @@ public sealed class ListenerDescriptor
     /// <summary>listen backlog。</summary>
     public int Backlog { get; init; } = 32;
 
-    /// <summary>该端点的最大并发会话数。</summary>
+    /// <summary>
+    /// 会话模式。默认 <see cref="ListenerSessionMode.Replace"/>：
+    /// 该端点同时只保留一个活动连接，新连接进来会立刻顶掉旧连接。
+    /// 设为 <see cref="ListenerSessionMode.Multi"/> 才允许多会话并发（受 <see cref="MaxSessions"/> 限制）。
+    /// </summary>
+    public ListenerSessionMode SessionMode { get; init; } = ListenerSessionMode.Replace;
+
+    /// <summary>该端点的最大并发会话数；仅在 <see cref="ListenerSessionMode.Multi"/> 下生效。</summary>
     public int MaxSessions { get; init; } = 64;
 
     public HandshakeOptions Handshake { get; init; } = new();
