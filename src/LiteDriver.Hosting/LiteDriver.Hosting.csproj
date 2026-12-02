@@ -1,13 +1,13 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFrameworks>net8.0;net10.0</TargetFrameworks>
+    <TargetFramework>net10.0</TargetFramework>
     <AssemblyName>LiteDriver.Hosting</AssemblyName>
     <RootNamespace>LiteDriver.Hosting</RootNamespace>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <NoWarn>$(NoWarn);CS1591</NoWarn>
-    <IsAotCompatible Condition="$([MSBuild]::IsTargetFrameworkCompatible('$(TargetFramework)', 'net8.0'))">true</IsAotCompatible>
-    <IsTrimmable Condition="$([MSBuild]::IsTargetFrameworkCompatible('$(TargetFramework)', 'net8.0'))">true</IsTrimmable>
+    <IsAotCompatible>true</IsAotCompatible>
+    <IsTrimmable>true</IsTrimmable>
     <JsonSerializerIsReflectionEnabledByDefault>false</JsonSerializerIsReflectionEnabledByDefault>
   </PropertyGroup>
 
@@ -27,17 +27,11 @@
 
   <ItemGroup>
     <!-- 只引用抽象包，不引入任何运行时实现，与 NanoServer 的做法一致。
-         这些包分别提供 net8.0 与 net10.0 资产，双目标下均能正确解析。
          刻意不引用 Microsoft.Extensions.Options：本包不使用 IOptions，
-         选项通过 LiteDriverHostOptions 以 POCO 形式显式传递。 -->
-    <!-- 版本按目标框架取匹配的大版本：net8.0 用 8.0.x。
-         否则 net8.0 目标会解析到 10.0.0 的抽象包，连带拉入
-         System.Text.Json 10.0.0 的 net8.0 资产，其修剪告警会让
-         NativeAOT 发布以 IL2104 失败。 -->
-    <PackageReference Include="Microsoft.Extensions.Hosting.Abstractions" Version="8.0.1" Condition="'$(TargetFramework)' == 'net8.0'" />
-    <PackageReference Include="Microsoft.Extensions.Hosting.Abstractions" Version="10.0.0" Condition="'$(TargetFramework)' == 'net10.0'" />
-    <PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" Version="8.0.2" Condition="'$(TargetFramework)' == 'net8.0'" />
-    <PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" Version="10.0.0" Condition="'$(TargetFramework)' == 'net10.0'" />
+         选项通过 LiteDriverHostOptions 以 POCO 形式显式传递。
+         单一 net10.0 目标后无需按 TFM 分版本，10.0.0 的抽象包直接匹配。 -->
+    <PackageReference Include="Microsoft.Extensions.Hosting.Abstractions" Version="10.0.0" />
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" Version="10.0.0" />
   </ItemGroup>
 
   <ItemGroup>

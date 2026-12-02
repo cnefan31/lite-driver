@@ -105,7 +105,6 @@ jobs:
           fi
           echo "核心包零依赖，符合承诺"
           test -f README.md || { echo "::error::包内缺 README.md"; exit 1; }
-          test -f lib/net8.0/LiteDriver.dll || { echo "::error::缺 net8.0 目标"; exit 1; }
           test -f lib/net10.0/LiteDriver.dll || { echo "::error::缺 net10.0 目标"; exit 1; }
           echo "包结构校验通过"
 

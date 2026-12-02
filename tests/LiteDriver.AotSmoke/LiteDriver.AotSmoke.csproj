@@ -2,7 +2,7 @@
 
   <PropertyGroup>
     <OutputType>Exe</OutputType>
-    <TargetFrameworks>net8.0;net10.0</TargetFrameworks>
+    <TargetFramework>net10.0</TargetFramework>
     <AssemblyName>LiteDriver.AotSmoke</AssemblyName>
     <RootNamespace>LiteDriver.AotSmoke</RootNamespace>
     <Nullable>enable</Nullable>
@@ -18,8 +18,7 @@
 
   <PropertyGroup>
     <!-- 固定到已修复 GHSA-p3jp-9v83-76w9 的 ILCompiler 版本，规避 NU1903 -->
-    <RuntimeFrameworkVersion Condition="'$(TargetFramework)' == 'net8.0'">8.0.33</RuntimeFrameworkVersion>
-    <RuntimeFrameworkVersion Condition="'$(TargetFramework)' == 'net10.0'">10.0.14</RuntimeFrameworkVersion>
+    <RuntimeFrameworkVersion>10.0.14</RuntimeFrameworkVersion>
   </PropertyGroup>
 
   <ItemGroup>

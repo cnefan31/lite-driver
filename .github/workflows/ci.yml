@@ -20,10 +20,6 @@ jobs:
   build-test:
     name: 构建 / 测试 / 打包
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        dotnet: ['8.0.x', '10.0.x']
 
     steps:
       - uses: actions/checkout@v4
@@ -33,9 +29,7 @@ jobs:
       - name: 安装 .NET
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: |
-            ${{ matrix.dotnet }}
-            10.0.x
+          dotnet-version: '10.0.x'
 
       - name: 还原
         run: dotnet restore LiteDriver.slnx
@@ -82,7 +76,7 @@ jobs:
       - name: 上传包产物
         uses: actions/upload-artifact@v4
         with:
-          name: nupkg-dotnet-${{ matrix.dotnet }}
+          name: nupkg
           path: |
             artifacts/*.nupkg
             artifacts/*.snupkg
@@ -137,20 +131,6 @@ jobs:
           "$BIN" | tee smoke10.log
           grep -q "ALL CHECKS PASSED" smoke10.log
 
-      - name: 发布并运行 net8.0 原生二进制
-        shell: bash
-        run: |
-          set -e
-          dotnet publish tests/LiteDriver.AotSmoke/LiteDriver.AotSmoke.csproj -c Release -f net8.0 -r ${{ matrix.rid }} -o publish/aot8 -warnaserror
-          if [ -f publish/aot8/LiteDriver.AotSmoke.runtimeconfig.json ]; then
-            echo "::error::net8.0 产物含 runtimeconfig.json，不是真 AOT"
-            exit 1
-          fi
-          BIN=publish/aot8/LiteDriver.AotSmoke
-          if [ "${{ runner.os }}" = "Windows" ]; then BIN="$BIN.exe"; fi
-          "$BIN" | tee smoke8.log
-          grep -q "ALL CHECKS PASSED" smoke8.log
-
       - name: 发布并运行编排库的原生二进制（net10.0）
         shell: bash
         run: |
@@ -167,23 +147,21 @@ jobs:
           "$BIN" | tee orch.log
           grep -q "ALL CHECKS PASSED" orch.log
 
-      - name: 发布并运行 Hosting 集成的原生二进制（net10.0 / net8.0）
+      - name: 发布并运行 Hosting 集成的原生二进制（net10.0）
         shell: bash
         run: |
           set -e
-          for TFM in net10.0 net8.0; do
-            OUT="publish/host-${TFM}"
-            dotnet publish tests/LiteDriver.Hosting.AotSmoke/LiteDriver.Hosting.AotSmoke.csproj \
-              -c Release -f "$TFM" -r ${{ matrix.rid }} -o "$OUT" -warnaserror
-            if [ -f "$OUT/LiteDriver.Hosting.AotSmoke.runtimeconfig.json" ]; then
-              echo "::error::$TFM Hosting 产物含 runtimeconfig.json，不是真 AOT"
-              exit 1
-            fi
-            BIN="$OUT/LiteDriver.Hosting.AotSmoke"
-            if [ "${{ runner.os }}" = "Windows" ]; then BIN="$BIN.exe"; fi
-            "$BIN" | tee "host-${TFM}.log"
-            grep -q "ALL CHECKS PASSED" "host-${TFM}.log"
-          done
+          OUT="publish/host-net10.0"
+          dotnet publish tests/LiteDriver.Hosting.AotSmoke/LiteDriver.Hosting.AotSmoke.csproj \
+            -c Release -f net10.0 -r ${{ matrix.rid }} -o "$OUT" -warnaserror
+          if [ -f "$OUT/LiteDriver.Hosting.AotSmoke.runtimeconfig.json" ]; then
+            echo "::error::Hosting 产物含 runtimeconfig.json，不是真 AOT"
+            exit 1
+          fi
+          BIN="$OUT/LiteDriver.Hosting.AotSmoke"
+          if [ "${{ runner.os }}" = "Windows" ]; then BIN="$BIN.exe"; fi
+          "$BIN" | tee host-net10.0.log
+          grep -q "ALL CHECKS PASSED" host-net10.0.log
 
   test-bench:
     name: 可视化测试台双驱动连通验证

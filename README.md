@@ -26,7 +26,7 @@ dotnet add package LiteDriver
 dotnet add package LiteDriver.Hosting   # 需要通用主机集成时
 ```
 
-支持 `net8.0` 与 `net10.0`。
+目标框架为 `net10.0`（单目标，不提供 `net8.0` 资产）。
 
 ### 依赖声明
 
