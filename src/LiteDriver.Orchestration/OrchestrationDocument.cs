@@ -38,8 +38,26 @@ public sealed class OrchestrationDocument
     /// <summary>
     /// 编译出的会话配置。为 <c>null</c> 表示保存时图尚未通过校验——
     /// 这种文档只能用于继续编辑，加载后必须重新编译才能启动。
+    /// <para>
+    /// <b>重要限制</b>：会话只承载<b>连接层</b>（协议、编解码器参数、通道）。
+    /// 图中的 decoder / encoder / transform / handler / sink 节点属于编排引擎的
+    /// 数据处理链路，<b>不会</b>被编译进会话——它们需要编解码器实现、处理器与出口的
+    /// 运行时，只有编排引擎持有这些。因此直接部署导出的会话，收到数据后无人处理；
+    /// 需要数据处理时，要么经编排引擎运行，要么在宿主里自行接线。
+    /// </para>
     /// </summary>
     public SessionDescriptor[]? Sessions { get; set; }
+
+    /// <summary>
+    /// 图里存在未编入会话的数据处理节点时，给出这些节点类型，便于调用方提示用户。
+    /// 用于说明「部署后只建连接、不做数据处理」这一限制不是静默的。
+    /// </summary>
+    public IReadOnlyList<string> UncompiledDataFlowNodeTypes =>
+        Graph.Nodes
+            .Select(n => n.NodeType)
+            .Where(t => t is "decoder" or "encoder" or "transform" or "handler" or "sink")
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
 
     /// <summary>是否可直接启动（保存时编译通过，含运行配置）。</summary>
     public bool IsRunnable => Sessions is { Length: > 0 };

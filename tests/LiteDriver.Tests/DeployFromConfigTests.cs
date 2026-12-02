@@ -43,7 +43,7 @@ public sealed class DeployFromConfigTests
         var path = WriteTemp(json);
         try
         {
-            var descriptors = await LiteDriver.SampleHost.Program.LoadDescriptorsAsync(path);
+            var (descriptors, _) = await LiteDriver.SampleHost.Program.LoadDescriptorsAsync(path);
 
             Assert.Single(descriptors);
             Assert.Equal("listen", descriptors[0].SessionId);
@@ -76,7 +76,7 @@ public sealed class DeployFromConfigTests
         var path = WriteTemp(json);
         try
         {
-            var descriptors = await LiteDriver.SampleHost.Program.LoadDescriptorsAsync(path);
+            var (descriptors, _) = await LiteDriver.SampleHost.Program.LoadDescriptorsAsync(path);
 
             Assert.Single(descriptors);
             Assert.Equal("dev-a", descriptors[0].SessionId);
@@ -103,7 +103,7 @@ public sealed class DeployFromConfigTests
         var path = WriteTemp(json);
         try
         {
-            var descriptors = await LiteDriver.SampleHost.Program.LoadDescriptorsAsync(path);
+            var (descriptors, _) = await LiteDriver.SampleHost.Program.LoadDescriptorsAsync(path);
             Assert.Empty(descriptors);
         }
         finally
@@ -119,7 +119,8 @@ public sealed class DeployFromConfigTests
         try
         {
             // JsonReaderException 继承自 JsonException，用 ThrowsAny 才不限定精确类型。
-            await Assert.ThrowsAnyAsync<JsonException>(async () => await LiteDriver.SampleHost.Program.LoadDescriptorsAsync(path));
+            await Assert.ThrowsAnyAsync<JsonException>(async () =>
+                await LiteDriver.SampleHost.Program.LoadDescriptorsAsync(path));
         }
         finally
         {
@@ -148,7 +149,7 @@ public sealed class DeployFromConfigTests
         var path = WriteTemp(json);
         try
         {
-            var descriptors = await LiteDriver.SampleHost.Program.LoadDescriptorsAsync(path);
+            var (descriptors, _) = await LiteDriver.SampleHost.Program.LoadDescriptorsAsync(path);
             Assert.Single(descriptors);
 
             await using var session = new SessionCatalog()
@@ -158,6 +159,78 @@ public sealed class DeployFromConfigTests
             var result = await session.StartAsync(descriptors[0]);
             Assert.True(result.Succeeded, result.Describe());
             Assert.True(session.GetBoundPort("listen") > 0);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public async Task Should_ReportDataFlowNodesNotCompiledIntoSession()
+    {
+        // 会话只承载连接层。图里的 decoder/encoder/handler/sink 不会随配置部署，
+        // 必须能被调用方发现，否则用户会误以为部署后数据已被处理。
+        const string json = """
+        {
+          "formatVersion": 1,
+          "graph": {
+            "nodes": [
+              { "id": "srv", "nodeType": "server", "settings": { "kindId": "length-prefix", "port": "0" } },
+              { "id": "dec", "nodeType": "decoder", "settings": { "codecId": "text" } },
+              { "id": "enc", "nodeType": "encoder", "settings": { "codecId": "text" } },
+              { "id": "h", "nodeType": "handler", "settings": { "handlerId": "log" } },
+              { "id": "k", "nodeType": "sink", "settings": { "sinkId": "queue" } }
+            ],
+            "edges": []
+          },
+          "sessions": [
+            {
+              "sessionId": "srv",
+              "kindId": "length-prefix",
+              "channels": [ { "channelId": "srv", "direction": "Server", "port": 0 } ]
+            }
+          ]
+        }
+        """;
+
+        var path = WriteTemp(json);
+        try
+        {
+            var (descriptors, dataFlow) = await LiteDriver.SampleHost.Program.LoadDescriptorsAsync(path);
+
+            Assert.Single(descriptors);
+            // 四种数据处理节点都应被识别出来。
+            Assert.Contains("decoder", dataFlow);
+            Assert.Contains("encoder", dataFlow);
+            Assert.Contains("handler", dataFlow);
+            Assert.Contains("sink", dataFlow);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public async Task Should_ReportNoDataFlowForPlainSessionFile()
+    {
+        const string json = """
+        {
+          "sessions": [
+            { "sessionId": "x", "kindId": "passthrough",
+              "channels": [ { "channelId": "l", "direction": "Server", "port": 0 } ] }
+          ]
+        }
+        """;
+
+        var path = WriteTemp(json);
+        try
+        {
+            var (descriptors, dataFlow) = await LiteDriver.SampleHost.Program.LoadDescriptorsAsync(path);
+
+            Assert.Single(descriptors);
+            Assert.Empty(dataFlow);
         }
         finally
         {

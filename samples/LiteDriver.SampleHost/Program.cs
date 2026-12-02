@@ -148,9 +148,10 @@ public static class Program
         }
 
         List<SessionDescriptor> descriptors;
+        IReadOnlyList<string> dataFlowNodeTypes;
         try
         {
-            descriptors = await LoadDescriptorsAsync(path).ConfigureAwait(false);
+            (descriptors, dataFlowNodeTypes) = await LoadDescriptorsAsync(path).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is System.Text.Json.JsonException or IOException)
         {
@@ -196,8 +197,19 @@ public static class Program
             var result = await session.StartAsync(descriptor).ConfigureAwait(false);
             if (result.Succeeded)
             {
-                logger.LogInformation("会话 {Id} 已启动，通道：{Channels}",
-                    descriptor.SessionId, string.Join(",", descriptor.Channels.Select(c => c.ChannelId)));
+                // 服务端通道必须报出实际端口，否则用户不知道服务在哪监听。
+                var channels = string.Join("，", descriptor.Channels.Select(c =>
+                {
+                    if (c.Direction != ChannelDirection.Server)
+                    {
+                        return c.ChannelId + "(客户端)";
+                    }
+
+                    var port = session.GetBoundPort(c.ChannelId);
+                    return $"{c.ChannelId}(监听 {c.Host}:{port})";
+                }));
+
+                logger.LogInformation("会话 {Id} 已启动：{Channels}", descriptor.SessionId, channels);
             }
             else
             {
@@ -212,7 +224,26 @@ public static class Program
             return 2;
         }
 
-        Console.WriteLine("配置已加载，按 Ctrl+C 退出。");
+        var listening = descriptors
+            .SelectMany(d => d.Channels
+                .Where(c => c.Direction == ChannelDirection.Server)
+                .Select(c => $"{d.SessionId}/{c.ChannelId} -> {c.Host}:{session.GetBoundPort(c.ChannelId)}"))
+            .ToList();
+
+        Console.WriteLine(listening.Count > 0
+            ? "配置已加载，正在监听：" + string.Join("；", listening)
+            : "配置已加载（无服务端通道，仅出站）。");
+
+        // 会话只承载连接层；图里的数据处理节点不会被编译进来，必须明确告知，
+        // 否则用户会以为部署后数据已经被处理。
+        if (dataFlowNodeTypes.Count > 0)
+        {
+            Console.WriteLine(
+                $"注意：图中的 {string.Join("、", dataFlowNodeTypes)} 节点不会随配置部署——"
+                + "本宿主只建立连接、编解码器按配置工作，但数据流路由需经由编排引擎或自行接线。");
+        }
+
+        Console.WriteLine("按 Ctrl+C 退出。");
         var stop = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         Console.CancelKeyPress += (_, e) =>
         {
@@ -228,9 +259,11 @@ public static class Program
 
     /// <summary>
     /// 读取配置文件：顶层有 graph/sessions 视为编排文档（只取 sessions），
-    /// 否则按纯会话文件解析。免去用户手工裁剪格式。
+    /// 否则按纯会话文件解析。同时返回图里未被编译进会话的数据处理节点类型，
+    /// 供调用方提示用户「部署后只有连接、没有数据流」。
     /// </summary>
-    internal static async ValueTask<List<SessionDescriptor>> LoadDescriptorsAsync(string path)
+    internal static async ValueTask<(List<SessionDescriptor> Descriptors, IReadOnlyList<string> DataFlowNodeTypes)>
+        LoadDescriptorsAsync(string path)
     {
         var json = await File.ReadAllTextAsync(path).ConfigureAwait(false);
 
@@ -243,21 +276,43 @@ public static class Program
                              root.TryGetProperty("sessions", out _) || root.TryGetProperty("Sessions", out _);
             if (isDocument)
             {
+                // 收集图里存在、但不会被编译进会话的数据处理节点类型。
+                var dataFlow = new List<string>();
+                if ((root.TryGetProperty("graph", out var g) || root.TryGetProperty("Graph", out g)) &&
+                    g.ValueKind == System.Text.Json.JsonValueKind.Object &&
+                    (g.TryGetProperty("nodes", out var nodes) || g.TryGetProperty("Nodes", out nodes)) &&
+                    nodes.ValueKind == System.Text.Json.JsonValueKind.Array)
+                {
+                    foreach (var node in nodes.EnumerateArray())
+                    {
+                        if ((node.TryGetProperty("nodeType", out var nt) || node.TryGetProperty("NodeType", out nt)) &&
+                            nt.ValueKind == System.Text.Json.JsonValueKind.String)
+                        {
+                            var type = nt.GetString();
+                            if (type is "decoder" or "encoder" or "transform" or "handler" or "sink" &&
+                                !dataFlow.Contains(type))
+                            {
+                                dataFlow.Add(type);
+                            }
+                        }
+                    }
+                }
+
                 // 没有 sessions 说明保存时图未编译通过，无法直接启动。
                 if ((root.TryGetProperty("sessions", out var se) || root.TryGetProperty("Sessions", out se)) &&
                     se.ValueKind == System.Text.Json.JsonValueKind.Array)
                 {
                     var parsed = System.Text.Json.JsonSerializer.Deserialize(
                         se.GetRawText(), SessionJsonContext.Default.SessionDescriptorArray);
-                    return parsed is null ? [] : [.. parsed];
+                    return (parsed is null ? [] : [.. parsed], dataFlow);
                 }
 
-                return [];
+                return ([], dataFlow);
             }
         }
 
         var file = System.Text.Json.JsonSerializer.Deserialize(json, SessionJsonContext.Default.SessionFileConfig);
-        return file is null ? [] : [.. file.Sessions];
+        return (file is null ? [] : [.. file.Sessions], []);
     }
 
     private static string? GetArg(string[] args, string name)
