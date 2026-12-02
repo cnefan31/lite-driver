@@ -30,8 +30,14 @@
          这些包分别提供 net8.0 与 net10.0 资产，双目标下均能正确解析。
          刻意不引用 Microsoft.Extensions.Options：本包不使用 IOptions，
          选项通过 LiteDriverHostOptions 以 POCO 形式显式传递。 -->
-    <PackageReference Include="Microsoft.Extensions.Hosting.Abstractions" Version="10.0.0" />
-    <PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" Version="10.0.0" />
+    <!-- 版本按目标框架取匹配的大版本：net8.0 用 8.0.x。
+         否则 net8.0 目标会解析到 10.0.0 的抽象包，连带拉入
+         System.Text.Json 10.0.0 的 net8.0 资产，其修剪告警会让
+         NativeAOT 发布以 IL2104 失败。 -->
+    <PackageReference Include="Microsoft.Extensions.Hosting.Abstractions" Version="8.0.1" Condition="'$(TargetFramework)' == 'net8.0'" />
+    <PackageReference Include="Microsoft.Extensions.Hosting.Abstractions" Version="10.0.0" Condition="'$(TargetFramework)' == 'net10.0'" />
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" Version="8.0.2" Condition="'$(TargetFramework)' == 'net8.0'" />
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" Version="10.0.0" Condition="'$(TargetFramework)' == 'net10.0'" />
   </ItemGroup>
 
   <ItemGroup>
