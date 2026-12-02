@@ -196,4 +196,44 @@ public sealed class OrchestrationDocumentTests
             Assert.True(session.GetBoundPort("srv") > 0);
         }
     }
+
+    [Fact]
+    public void Should_AcceptBareGraphWhenParsedLeniently()
+    {
+        // 「导出配置」的产物必须能直接当启动输入，不必手工裁成裸图。
+        var bare = """
+        {
+          "nodes": [ { "id": "s", "nodeType": "server", "label": "s",
+                        "settings": { "kindId": "length-prefix", "host": "127.0.0.1", "port": "0" } } ],
+          "edges": []
+        }
+        """;
+
+        var document = OrchestrationDocument.ParseLenient(bare);
+
+        Assert.Single(document.Graph.Nodes);
+        Assert.Equal("s", document.Graph.Nodes[0].Id);
+        // 裸图不含运行配置，导入时才编译。
+        Assert.False(document.IsRunnable);
+    }
+
+    [Fact]
+    public void Should_AcceptDocumentWhenParsedLeniently()
+    {
+        var original = OrchestrationDocument.FromGraph(ValidGraph(), "doc", Compile);
+        var parsed = OrchestrationDocument.ParseLenient(original.ToJson());
+
+        Assert.Equal(3, parsed.Graph.Nodes.Count);
+        Assert.True(parsed.IsRunnable);
+        Assert.Equal("doc", parsed.Name);
+    }
+
+    [Fact]
+    public void Should_RejectNonObjectWhenParsedLeniently()
+    {
+        Assert.Throws<System.Text.Json.JsonException>(
+            () => OrchestrationDocument.ParseLenient("[1,2,3]"));
+        Assert.Throws<System.Text.Json.JsonException>(
+            () => OrchestrationDocument.ParseLenient("not json"));
+    }
 }

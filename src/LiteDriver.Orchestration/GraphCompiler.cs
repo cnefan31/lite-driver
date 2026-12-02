@@ -226,8 +226,8 @@ public static class GraphCompiler
             {
                 issues.Add(new CompileIssue(
                     "edge_type_mismatch",
-                    $"类型不匹配：{from.Label} 输出 {outPort.DataType}，但 {to.Label} 输入要求 {inPort.DataType}；" +
-                    $"类型不匹配，中间需要一个转换节点",
+                    $"类型不匹配：'{from.Label}.{outPort.Id}' 输出 {outPort.DataType}，" +
+                    $"而 '{to.Label}.{inPort.Id}' 要求 {inPort.DataType}；中间需要一个转换节点（如解码器/编码器）",
                     to.Id));
             }
         }

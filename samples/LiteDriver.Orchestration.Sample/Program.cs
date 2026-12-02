@@ -54,17 +54,45 @@ public static class Program
             stop.TrySetResult(true);
         };
 
-        // 支持通过命令行灌入一份初始图，便于自动化验证。
+        // 支持通过命令行灌入一份初始配置，便于自动化验证与「导出即用」。
+        // 同时接受导出的文档格式与裸图；空图视为失败，避免静默启动成空编排。
         var graphFile = GetArg(args, "--graph");
-        if (graphFile is not null && File.Exists(graphFile))
+        if (graphFile is not null)
         {
-            var json = await File.ReadAllTextAsync(graphFile).ConfigureAwait(false);
-            var graph = JsonSerializer.Deserialize(json, OrchestrationJsonContext.Default.OrchestrationGraph);
-            if (graph is not null)
+            if (!File.Exists(graphFile))
             {
-                var report = await engine.ApplyAsync(graph).ConfigureAwait(false);
-                Console.WriteLine($"已从 {graphFile} 应用初始图：ok={report.Ok} rev={report.Revision} msg={report.Message}");
+                Console.Error.WriteLine($"配置文件不存在：{graphFile}");
+                return 2;
             }
+
+            OrchestrationDocument document;
+            try
+            {
+                document = await OrchestrationDocument.LoadAsync(graphFile).ConfigureAwait(false);
+            }
+            catch (JsonException ex)
+            {
+                Console.Error.WriteLine($"配置文件解析失败：{ex.Message}");
+                return 2;
+            }
+
+            if (document.Graph.Nodes.Count == 0)
+            {
+                Console.Error.WriteLine(
+                    $"配置文件 {graphFile} 不含任何节点，拒绝启动；请检查是否为正确的编排配置。");
+                return 2;
+            }
+
+            var report = await engine.ImportDocumentAsync(document).ConfigureAwait(false);
+            if (!report.Ok)
+            {
+                Console.Error.WriteLine(
+                    $"应用初始配置失败：{string.Join("；", report.Issues.Select(i => i.Message))}");
+                return 2;
+            }
+
+            Console.WriteLine(
+                $"已从 {graphFile} 应用初始配置：{document.Graph.Nodes.Count} 节点，rev={report.Revision}");
         }
 
         await stop.Task.ConfigureAwait(false);

@@ -68,14 +68,57 @@ public sealed class OrchestrationDocument
         return document;
     }
 
-    /// <summary>从文件读取。</summary>
+    /// <summary>
+    /// 宽松解析：既接受本文档格式（含 <c>graph</c>），也接受裸 <see cref="OrchestrationGraph"/>。
+    /// <para>
+    /// 这样「导出配置」的产物可以直接作为启动输入，不必先手工裁成裸图——
+    /// 两种格式混用是实际使用中最容易踩的坑。
+    /// </para>
+    /// </summary>
+    /// <exception cref="JsonException">两种格式都不匹配。</exception>
+    public static OrchestrationDocument ParseLenient(string json)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(json);
+
+        JsonDocument probe;
+        try
+        {
+            probe = JsonDocument.Parse(json);
+        }
+        catch (JsonException ex)
+        {
+            throw new JsonException("不是合法 JSON：" + ex.Message, ex);
+        }
+
+        using (probe)
+        {
+            if (probe.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                throw new JsonException("顶层必须是 JSON 对象");
+            }
+
+            // 有 graph 字段 → 本文档格式；否则按裸图处理。
+            if (probe.RootElement.TryGetProperty("graph", out _) ||
+                probe.RootElement.TryGetProperty("Graph", out _))
+            {
+                return Parse(json);
+            }
+
+            var graph = JsonSerializer.Deserialize(json, OrchestrationJsonContext.Relaxed.OrchestrationGraph)
+                ?? throw new JsonException("裸图解析失败");
+
+            return new OrchestrationDocument { Graph = graph };
+        }
+    }
+
+    /// <summary>从文件读取（宽松版，兼容裸图）。</summary>
     public static async ValueTask<OrchestrationDocument> LoadAsync(
         string path,
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
         var json = await File.ReadAllTextAsync(path, cancellationToken).ConfigureAwait(false);
-        return Parse(json);
+        return ParseLenient(json);
     }
 
     /// <summary>写入文件。目录不存在时自动创建。</summary>

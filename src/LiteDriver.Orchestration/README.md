@@ -276,6 +276,14 @@ curl -s -X POST http://127.0.0.1:8110/api/import \
 图尚未通过校验时 `sessions` 为 `null`——这种文档仍可保存（编辑到一半能落盘），
 加载后需要重新编译才能启动。
 
+导出的文件可直接作为启动输入（`--graph` 同时接受文档与裸图，空图会被拒绝）：
+
+```bash
+# 先导出一份，再直接用它启动编排服务
+curl -s 'http://127.0.0.1:8110/api/export?name=line-a' -o line-a.json
+dotnet run --project samples/LiteDriver.Orchestration.Sample -- --graph line-a.json
+```
+
 导出的 `sessions` 是标准 `SessionDescriptor`，因此**可以脱离编排服务**直接跑：
 
 ```csharp
