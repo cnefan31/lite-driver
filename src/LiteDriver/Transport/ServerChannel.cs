@@ -104,6 +104,7 @@ internal sealed class ServerChannel : IAsyncDisposable
         {
             Kind = SessionEventKind.StateChanged,
             Direction = ConnectionDirection.Server,
+            SessionId = _session.SessionId,
             ChannelId = _channel.ChannelId,
             Generation = Generation,
             Detail = "listening",
@@ -136,7 +137,8 @@ internal sealed class ServerChannel : IAsyncDisposable
                 {
                     Kind = SessionEventKind.ProtocolFault,
                     Direction = ConnectionDirection.Server,
-                    ChannelId = _channel.ChannelId,
+                    SessionId = _session.SessionId,
+            ChannelId = _channel.ChannelId,
                     Detail = "accept:" + ex.SocketErrorCode,
                     TimestampTicks = _time.GetUtcNow().UtcTicks
                 });
@@ -185,7 +187,8 @@ internal sealed class ServerChannel : IAsyncDisposable
             {
                 Kind = SessionEventKind.ConnectionReplaced,
                 Direction = ConnectionDirection.Server,
-                ChannelId = _channel.ChannelId,
+                SessionId = _session.SessionId,
+            ChannelId = _channel.ChannelId,
                 Detail = "replaced-by-new-connection",
                 TimestampTicks = _time.GetUtcNow().UtcTicks
             });
@@ -272,7 +275,7 @@ internal sealed class ServerChannel : IAsyncDisposable
             protocol,
             _limits,
             _time,
-            null,
+            _session.SessionId,
             _channel.ChannelId,
             ConnectionDirection.Server,
             _session.KindId,
@@ -299,6 +302,7 @@ internal sealed class ServerChannel : IAsyncDisposable
         {
             Kind = SessionEventKind.ConnectionAccepted,
             Direction = ConnectionDirection.Server,
+            SessionId = _session.SessionId,
             ChannelId = _channel.ChannelId,
             ConnectionId = connectionId,
             Epoch = epoch,
@@ -316,7 +320,8 @@ internal sealed class ServerChannel : IAsyncDisposable
             {
                 Kind = SessionEventKind.ProtocolFault,
                 Direction = ConnectionDirection.Server,
-                ChannelId = _channel.ChannelId,
+                SessionId = _session.SessionId,
+            ChannelId = _channel.ChannelId,
                 ConnectionId = connectionId,
                 Epoch = epoch,
                 Detail = "session:" + ex.GetType().Name,
@@ -339,7 +344,8 @@ internal sealed class ServerChannel : IAsyncDisposable
             {
                 Kind = SessionEventKind.ConnectionClosed,
                 Direction = ConnectionDirection.Server,
-                ChannelId = _channel.ChannelId,
+                SessionId = _session.SessionId,
+            ChannelId = _channel.ChannelId,
                 ConnectionId = connectionId,
                 Epoch = epoch,
                 TimestampTicks = _time.GetUtcNow().UtcTicks
@@ -353,6 +359,7 @@ internal sealed class ServerChannel : IAsyncDisposable
         {
             Kind = SessionEventKind.ConnectionRejected,
             Direction = ConnectionDirection.Server,
+            SessionId = _session.SessionId,
             ChannelId = _channel.ChannelId,
             Detail = reason,
             TimestampTicks = _time.GetUtcNow().UtcTicks
@@ -428,7 +435,8 @@ internal sealed class ServerChannel : IAsyncDisposable
                 {
                     Kind = SessionEventKind.CleanupTimeout,
                     Direction = ConnectionDirection.Server,
-                    ChannelId = _channel.ChannelId,
+                    SessionId = _session.SessionId,
+            ChannelId = _channel.ChannelId,
                     Detail = "accept-loop",
                     TimestampTicks = _time.GetUtcNow().UtcTicks
                 });

@@ -871,4 +871,48 @@ public sealed class SessionModelTests
             await peer.WaitAsync(TimeSpan.FromSeconds(5));
         }
     }
+
+    [Fact]
+    public async Task Should_CarrySessionIdOnServerChannelEvents()
+    {
+        // 服务端通道的事件与连接上下文都要带 SessionId，
+        // 否则观测侧无法区分「哪个会话的哪个通道」。
+        var seen = new List<SessionEvent>();
+        var observer = new DelegateSessionObserver(e => { lock (seen) { seen.Add(e); } });
+
+        var catalog = new SessionCatalog()
+            .RegisterKind("line-lp", static ctx => new LineDeviceKind(ctx))
+            .UseObserver(observer);
+
+        await using var session = catalog.Build();
+        await session.StartAsync(new SessionDescriptor
+        {
+            SessionId = "sess-srv",
+            KindId = "line-lp",
+            Channels =
+            [
+                new ChannelDescriptor
+                {
+                    ChannelId = "listen", Direction = ChannelDirection.Server, Host = "127.0.0.1", Port = 0
+                }
+            ]
+        });
+
+        var port = session.GetBoundPort("listen");
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, port);
+
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (DateTime.UtcNow < deadline && session.GetConnectionCount("listen") == 0)
+        {
+            await Task.Delay(20);
+        }
+
+        lock (seen)
+        {
+            var accepted = seen.FirstOrDefault(e => e.Kind == SessionEventKind.ConnectionAccepted);
+            Assert.Equal("sess-srv", accepted.SessionId);
+            Assert.Equal("listen", accepted.ChannelId);
+        }
+    }
 }
