@@ -9,7 +9,11 @@ public sealed class PushFrame : IDisposable
 {
     private readonly InboundFrame _inner;
 
-    internal PushFrame(InboundFrame inner) => _inner = inner;
+    internal PushFrame(InboundFrame inner, InboundSessionHandle session)
+    {
+        _inner = inner;
+        Session = session;
+    }
 
     /// <summary>帧载荷（含该协议的帧头，由协议栈定义）。</summary>
     public ReadOnlyMemory<byte> Payload => _inner.Memory;
@@ -20,6 +24,9 @@ public sealed class PushFrame : IDisposable
     /// 此时业务层应改用 <see cref="Payload"/> 自行解析。
     /// </summary>
     public PayloadMessage Message => _inner.Message;
+
+    /// <summary>该帧所属的入站会话；便于在同一会话上回写应答。</summary>
+    public InboundSessionHandle Session { get; }
 
     public void Dispose() => _inner.Dispose();
 }
@@ -53,7 +60,7 @@ public readonly struct InboundSessionHandle
         try
         {
             var frame = await _runner.PushReader.ReadAsync(cancellationToken).ConfigureAwait(false);
-            return new PushFrame(frame);
+            return new PushFrame(frame, this);
         }
         catch (ChannelClosedException)
         {
@@ -81,6 +88,39 @@ public readonly struct InboundSessionHandle
         return sent is null
             ? ValueTask.CompletedTask
             : new ValueTask(sent.Task.WaitAsync(cancellationToken));
+    }
+
+    /// <summary>
+    /// 向该入站会话写一条业务消息：先按该会话配置的 <c>codecId</c> 编码，再分帧写出。
+    /// 返回 <c>false</c> 表示未配置 codec、编码失败或写队列已满；不抛异常，便于批量回写。
+    /// </summary>
+    public async ValueTask<bool> TrySendMessageAsync(
+        PayloadMessage message,
+        CancellationToken cancellationToken = default)
+    {
+        if (_runner is null)
+        {
+            return false;
+        }
+
+        if (!_runner.TryEnqueueMessage(message, out var sent, out _))
+        {
+            return false;
+        }
+
+        if (sent is not null)
+        {
+            try
+            {
+                await sent.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or TimeoutException)
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     public override string ToString() => $"inbound {ListenerId} conn={ConnectionId} epoch={Epoch}";

@@ -76,7 +76,8 @@ internal sealed class FrozenConfig
         FrozenListener[] listeners,
         IReadOnlyDictionary<string, FrozenDevice> deviceMap,
         IReadOnlyDictionary<string, FrozenListener> listenerMap,
-        IReadOnlyList<ApplyIssue> issues)
+        IReadOnlyList<ApplyIssue> issues,
+        IReadOnlyList<string> channelIds)
     {
         Revision = revision;
         Devices = devices;
@@ -84,6 +85,7 @@ internal sealed class FrozenConfig
         DeviceMap = deviceMap;
         ListenerMap = listenerMap;
         Issues = issues;
+        ChannelIds = channelIds;
     }
 
     public long Revision { get; }
@@ -98,10 +100,13 @@ internal sealed class FrozenConfig
 
     public IReadOnlyList<ApplyIssue> Issues { get; }
 
+    /// <summary>本次配置中由 <c>Channels</c> 展开而来的通道标识，保持书写顺序。</summary>
+    public IReadOnlyList<string> ChannelIds { get; }
+
     public bool IsValid => Issues.Count == 0;
 
     public static FrozenConfig Empty { get; } = new(
-        0, [], [], new Dictionary<string, FrozenDevice>(0), new Dictionary<string, FrozenListener>(0), []);
+        0, [], [], new Dictionary<string, FrozenDevice>(0), new Dictionary<string, FrozenListener>(0), [], []);
 
     /// <summary>
     /// 校验并冻结配置。所有失败在占用端口、拨号之前暴露，不在首次收包时才失败。
@@ -118,13 +123,24 @@ internal sealed class FrozenConfig
         CodecValidator? codecValidator = null)
     {
         var issues = new List<ApplyIssue>();
-        var devices = new List<FrozenDevice>(source.Devices.Length);
-        var listeners = new List<FrozenListener>(source.Listeners.Length);
+
+        // 双通道配置先展开成显式的设备与监听，之后走完全相同的校验路径。
+        // 展开失败只记录通道级 issue，仍继续校验其余条目，便于一次报全问题。
+        var expanded = ChannelExpander.Expand(source, issues);
+        var allDevices = expanded.Devices.Length == 0
+            ? source.Devices
+            : [.. source.Devices, .. expanded.Devices];
+        var allListeners = expanded.Listeners.Length == 0
+            ? source.Listeners
+            : [.. source.Listeners, .. expanded.Listeners];
+
+        var devices = new List<FrozenDevice>(allDevices.Length);
+        var listeners = new List<FrozenListener>(allListeners.Length);
         var deviceMap = new Dictionary<string, FrozenDevice>(StringComparer.Ordinal);
         var listenerMap = new Dictionary<string, FrozenListener>(StringComparer.Ordinal);
         var consumedPorts = new Dictionary<string, string>(StringComparer.Ordinal);
 
-        foreach (var d in source.Devices)
+        foreach (var d in allDevices)
         {
             var id = (d.DeviceId ?? "").Trim();
             if (id.Length == 0)
@@ -246,7 +262,7 @@ internal sealed class FrozenConfig
             deviceMap[id] = frozen;
         }
 
-        foreach (var l in source.Listeners)
+        foreach (var l in allListeners)
         {
             var id = (l.ListenerId ?? "").Trim();
             if (id.Length == 0)
@@ -359,7 +375,8 @@ internal sealed class FrozenConfig
             listenerMap[id] = frozen;
         }
 
-        return new FrozenConfig(revision, [.. devices], [.. listeners], deviceMap, listenerMap, issues);
+        return new FrozenConfig(
+            revision, [.. devices], [.. listeners], deviceMap, listenerMap, issues, expanded.ChannelIds);
     }
 
     private static FrozenRetry FreezeRetry(RetryOptions? o, string target, List<ApplyIssue> issues, out bool ok)

@@ -663,6 +663,87 @@ public sealed class LiteDriver : IAsyncDisposable, IDisposable
     public int GetListenerSessionCount(string listenerId) =>
         _listeners.TryGetValue(listenerId, out var supervisor) ? supervisor.ActiveSessions : 0;
 
+    // ---------------------------------------------------------------------
+    // 双通道门面：一个逻辑设备同时拥有发送侧（拨号）与接收侧（监听）时，
+    // 用同一个 ChannelId 把两条链路收拢成一个句柄。
+    // ---------------------------------------------------------------------
+
+    /// <summary>取一个双通道门面。通道未出现在配置中时不抛异常，句柄的 IsValid 为 false。</summary>
+    public ChannelHandle GetChannel(string channelId)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(channelId);
+        return new ChannelHandle(this, channelId);
+    }
+
+    /// <summary>
+    /// 当前配置里由 <c>Channels</c> 声明的通道标识。
+    /// 只返回书写时用 <c>Channels</c> 声明的条目；手工让设备与监听共用同一 id
+    /// 不会被算作通道，因为它没有「同属一台设备的两条链路」这层语义。
+    /// </summary>
+    public IReadOnlyList<string> GetChannelIds() => _config.ChannelIds;
+
+    internal bool HasChannelSide(string channelId) =>
+        _devices.ContainsKey(channelId) || _listeners.ContainsKey(channelId);
+
+    internal bool HasChannelSender(string channelId) => _devices.ContainsKey(channelId);
+
+    internal bool HasChannelReceiver(string channelId) => _listeners.ContainsKey(channelId);
+
+    /// <summary>沿发送侧发一条业务消息：先 codec 编码再分帧。</summary>
+    internal async ValueTask<SendResult> SendChannelMessageAsync(
+        string channelId,
+        Protocol.PayloadMessage message,
+        CancellationToken cancellationToken)
+    {
+        if (!_devices.TryGetValue(channelId, out var supervisor))
+        {
+            return SendResult.Fail("no-sender");
+        }
+
+        return await supervisor.SendMessageAsync(message, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// 从接收侧取下一帧。没有会话时最多等到 <paramref name="timeout"/>（默认 5 秒），
+    /// 期间有新会话接入即开始读取；超时返回 <c>null</c>。
+    /// </summary>
+    internal async ValueTask<PushFrame?> ReceiveChannelFrameAsync(
+        string channelId,
+        TimeSpan? timeout,
+        CancellationToken cancellationToken)
+    {
+        if (!_listeners.TryGetValue(channelId, out var supervisor))
+        {
+            return null;
+        }
+
+        var wait = timeout ?? TimeSpan.FromSeconds(5);
+        var deadline = _time.GetUtcNow() + wait;
+        while (true)
+        {
+            var handles = supervisor.SnapshotHandles();
+            if (handles.Length > 0)
+            {
+                // Replace 模式下通常只有一个会话；取最新的一个，符合"一台设备一条上报连接"的语义。
+                return await handles[^1].ReceiveAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            if (_time.GetUtcNow() >= deadline)
+            {
+                return null;
+            }
+
+            try
+            {
+                await Task.Delay(TimeSpan.FromMilliseconds(20), _time, cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return null;
+            }
+        }
+    }
+
     internal ListenerSupervisor? GetListenerSupervisor(string listenerId) =>
         _listeners.TryGetValue(listenerId, out var supervisor) ? supervisor : null;
 

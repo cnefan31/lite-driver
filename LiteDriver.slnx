@@ -5,6 +5,7 @@
     <Project Path="src/LiteDriver.Orchestration/LiteDriver.Orchestration.csproj" />
   </Folder>
   <Folder Name="/samples/">
+    <Project Path="samples/LiteDriver.ChannelSample/LiteDriver.ChannelSample.csproj" />
     <Project Path="samples/LiteDriver.SampleHost/LiteDriver.SampleHost.csproj" />
     <Project Path="samples/LiteDriver.TestBench/LiteDriver.TestBench.csproj" />
     <Project Path="samples/LiteDriver.Orchestration.Sample/LiteDriver.Orchestration.Sample.csproj" />

@@ -157,6 +157,59 @@ builder.RegisterKind("delimited", ctx => new DelimitedKind(ctx), DelimitedKind.V
 
 ---
 
+## 六·五、ChannelDescriptor（双通道）
+
+一台设备用两条连接分别收发时使用。`Channels` 与 `Devices` / `Listeners` 完全共存。
+
+```csharp
+new ChannelDescriptor
+{
+    ChannelId = "plc-1",             // 必填，展开后同时是 DeviceId 与 ListenerId
+    KindId = "modbus-like",          // 两侧共用协议；可被侧级覆盖
+    CodecId = "text",                // 两侧共用 codec；可被侧级覆盖
+    KindSettings = null,             // 两侧共用私有参数
+    CodecSettings = null,
+    Sender = new ChannelSenderOptions
+    {
+        Endpoints = [new EndpointDescriptor { Host = "192.168.1.10", Port = 502 }],
+        Retry = new RetryOptions { InitialMs = 500, MaxMs = 30_000, Jitter = 0.2 },
+        Heartbeat = new HeartbeatOptions { Enabled = false },
+        Handshake = new HandshakeOptions { TimeoutMs = 3000 }
+    },
+    Receiver = new ChannelReceiverOptions
+    {
+        Host = "0.0.0.0",
+        Port = 0,
+        SessionMode = ListenerSessionMode.Replace,
+        MaxSessions = 64
+    }
+}
+```
+
+| 参数 | 默认 | 说明 |
+| --- | --- | --- |
+| `ChannelId` | 必填 | 非空、唯一；同时作为展开后的 `DeviceId` 与 `ListenerId` |
+| `KindId` | 必填（或两侧各自指定） | 两侧共用的设备种类 |
+| `CodecId` | `null` | 两侧共用的编解码器；`null` 表示不用 |
+| `Sender` | `null` | 发送侧；`null` 表示该通道只接收 |
+| `Receiver` | `null` | 接收侧；`null` 表示该通道只发送 |
+
+侧级覆盖规则：
+
+| 字段 | 侧级为 `null` | 侧级为具体值 |
+| --- | --- | --- |
+| `KindId` | 继承通道级 | 覆盖通道级 |
+| `CodecId` | 继承通道级 | 覆盖；空字符串表示该侧**不用** codec |
+| `KindSettings` / `CodecSettings` | 继承通道级 | 覆盖通道级 |
+
+`Sender` 与 `Receiver` 同时为 `null` 报 `channel_no_side`。展开出的设备与监听仍走原有
+全部校验（`kind_unknown` / `codec_unknown` / `endpoint_*` / `listener_*`），通道层不绕过任何一条。
+
+> 接收侧默认 `SessionMode = Replace`，符合「一台设备一条上报连接」的现场语义。
+> 若多台设备共用同一个上报端口，才需要显式设成 `Multi`。
+
+---
+
 ## 七、三档典型配置
 
 ### 开发调试

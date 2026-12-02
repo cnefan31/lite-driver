@@ -51,5 +51,39 @@ public readonly struct DeviceHandle
         return _supervisor.SendAsync(frame, cancellationToken);
     }
 
+    /// <summary>
+    /// 单向发送一条业务消息：先用本设备配置的 <c>codecId</c> 编码，再分帧写出。
+    /// 未配置 codec 时返回 <c>ErrorCode = "no-codec"</c>。
+    /// </summary>
+    public ValueTask<SendResult> SendMessageAsync(
+        Protocol.PayloadMessage message,
+        CancellationToken cancellationToken = default)
+    {
+        if (_supervisor is null)
+        {
+            return ValueTask.FromResult(SendResult.Fail("handle-invalid"));
+        }
+
+        return _supervisor.SendMessageAsync(message, cancellationToken);
+    }
+
+    /// <summary>
+    /// 用本设备配置的 codec 把业务消息编码成请求载荷，再做一次单在途交换。
+    /// 未配置 codec 时返回 <c>NotSent</c> 且错误码 <c>no-codec</c>。
+    /// </summary>
+    public ValueTask<CommandResult> ExchangeMessageAsync(
+        Protocol.PayloadMessage message,
+        TimeSpan? timeout = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (_supervisor is null)
+        {
+            return ValueTask.FromResult(
+                CommandResult.None(CommandDisposition.NotSent, "handle-invalid", default, 0));
+        }
+
+        return _supervisor.ExchangeMessageAsync(message, timeout, cancellationToken);
+    }
+
     public override string ToString() => $"{DeviceId} ({State}) epoch={Epoch}";
 }

@@ -192,6 +192,55 @@ builder.RegisterKind("stx-etx", ctx => new DelimitedKind(ctx), DelimitedKind.Val
 
 交付的帧**包含标记本身**；起始标记之前的垃圾字节会被静默丢弃并重新同步。
 
+## 双通道：一台设备收发各一条连接
+
+现场常见拓扑是设备开两条连接：一条只收命令、一条只上报。用 `Channels` 声明这种配对，
+比手工写一个设备加一个监听更直接：
+
+```csharp
+await driver.StartAsync(new DriverConfig
+{
+    Channels =
+    [
+        new ChannelDescriptor
+        {
+            ChannelId = "plc-1",        // 展开后同时是 DeviceId 与 ListenerId
+            KindId = "modbus-like",     // 两侧共用协议
+            CodecId = "text",           // 两侧共用编解码器
+            Sender = new ChannelSenderOptions            // 主动拨号：下发
+            {
+                Endpoints = [new EndpointDescriptor { Host = "192.168.1.10", Port = 502 }]
+            },
+            Receiver = new ChannelReceiverOptions { Port = 0 }   // 监听接入：上报
+        }
+    ]
+});
+
+var ch = driver.GetChannel("plc-1");
+
+await ch.SendMessageAsync(PayloadMessage.From(new TextMessage("setpoint=42")));
+
+using var frame = await ch.ReceiveAsync(TimeSpan.FromSeconds(10));
+if (frame?.Message.HasValue == true)
+{
+    var reading = frame.Message.As<TextMessage>();
+}
+```
+
+`Channels` 是书写层的便捷写法，不引入新的运行模型：每项展开成一条 `DeviceDescriptor` 与一条
+`ListenerDescriptor`（id 都等于 `ChannelId`），随后走与显式配置完全相同的校验、冻结与事务路径。
+
+| 要点 | 说明 |
+| --- | --- |
+| 共存 | `Devices` / `Listeners` / `Channels` 可混用；展开结果合并后统一校验 |
+| 单侧 | `Sender` 或 `Receiver` 留 `null` 即该侧不存在 |
+| 覆盖 | 侧级 `KindId`/`CodecId`/`KindSettings`/`CodecSettings` 非 `null` 即覆盖通道级 |
+| 禁用 codec | 侧级 `CodecId = ""` 表示该侧显式不用 codec；`null` 表示继承 |
+| 句柄 | `ChannelHandle` 不缓存资源，热更新与会话替换后自动指向新链路 |
+| 协议不变 | 分帧器、`IDeviceKind`、`IPayloadCodec` 沿用单通道的全部注册与配置方式 |
+
+细节见 [docs/API.md 第十节](./docs/API.md#十双通道channels)。
+
 ## 命令结果语义
 
 | Disposition | 含义 | 可否自动重试 |
@@ -221,6 +270,7 @@ builder.RegisterKind("stx-etx", ctx => new DelimitedKind(ctx), DelimitedKind.Val
 
 ## 示例
 
+- [samples/LiteDriver.ChannelSample](./samples/LiteDriver.ChannelSample) —— **双通道示例**：一台设备两条连接，一条下发命令、一条上报数据，收发走同一个 `ChannelHandle`
 - [samples/LiteDriver.SampleHost](./samples/LiteDriver.SampleHost) —— 通用主机 + 本地模拟设备，演示建连、交换、断链重连、运行期增删改与优雅停机
 - [samples/LiteDriver.TestBench](./samples/LiteDriver.TestBench) —— **可视化测试台**：同屏运行客户端驱动与服务端驱动，两者互连做连通测试，可切换协议快速验证自定义帧格式
 - [samples/LiteDriver.Orchestration.Sample](./samples/LiteDriver.Orchestration.Sample) —— **功能编排**宿主样例：拖拽编排客户端/服务端/协议并热应用

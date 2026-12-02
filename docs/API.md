@@ -307,10 +307,13 @@ void OnEvent(in DriverEvent e);
 
 | 类型 | 关键字段 |
 | --- | --- |
-| `DriverConfig` | `Devices[]`、`Listeners[]` |
+| `DriverConfig` | `Devices[]`、`Listeners[]`、`Channels[]` |
 | `DeviceDescriptor` | `DeviceId`、`KindId`、`Endpoints[]`、`Retry`、`Heartbeat`、`Handshake`、`KindSettings` |
 | `EndpointDescriptor` | `Host`、`Port`、`EndpointId`、`SettleMs` |
 | `ListenerDescriptor` | `ListenerId`、`KindId`、`Host`、`Port`、`Backlog`、`SessionMode`、`MaxSessions`、`Handshake`、`Heartbeat`、`KindSettings` |
+| `ChannelDescriptor` | `ChannelId`、`KindId`、`CodecId`、`KindSettings`、`CodecSettings`、`Sender`、`Receiver` |
+| `ChannelSenderOptions` | `Endpoints[]`、`Retry`、`Heartbeat`、`Handshake`，可选覆盖 `KindId`/`CodecId`/`KindSettings`/`CodecSettings` |
+| `ChannelReceiverOptions` | `Host`、`Port`、`Backlog`、`SessionMode`、`MaxSessions`、`Heartbeat`、`Handshake`，可选覆盖同上 |
 
 > `SessionMode` 默认 `Replace`：同一监听端点只保留一个活动连接，新连接进来会立刻替换旧连接（旧会话以 `SessionEndReason.Replaced` 结束，并发出 `SessionReplaced` 事件）。需要多设备并存时显式设为 `Multi`。
 | `RetryOptions` | `InitialMs`、`MaxMs`、`Jitter`、`ConnectTimeoutMs`、`EndpointCooldownMs` |
@@ -344,3 +347,97 @@ foreach (var session in driver.GetInboundSessions("gateway-01"))
 ```
 
 入站会话只投递帧，不自动应答——如何回应由业务决定。
+
+---
+
+## 十、双通道（Channels）
+
+现场常见拓扑：一台设备开两条连接，一条只收命令、一条只上报数据。用 `Channels` 描述这种配对，
+比手工写一个 `DeviceDescriptor` 加一个 `ListenerDescriptor` 更直接。
+
+```csharp
+await driver.StartAsync(new DriverConfig
+{
+    Channels =
+    [
+        new ChannelDescriptor
+        {
+            ChannelId = "plc-1",      // 展开后同时是 DeviceId 与 ListenerId
+            KindId = "modbus-like",   // 两侧共用协议
+            CodecId = "text",         // 两侧共用编解码器
+            Sender = new ChannelSenderOptions
+            {
+                Endpoints = [new EndpointDescriptor { Host = "192.168.1.10", Port = 502 }]
+            },
+            Receiver = new ChannelReceiverOptions { Host = "0.0.0.0", Port = 0 }
+        }
+    ]
+});
+
+var ch = driver.GetChannel("plc-1");
+
+// 发送侧：编码 + 分帧 + 写出
+await ch.SendMessageAsync(PayloadMessage.From(new TextMessage("setpoint=42")));
+
+// 接收侧：分帧 + 解码
+using var frame = await ch.ReceiveAsync(TimeSpan.FromSeconds(10));
+if (frame?.Message.HasValue == true)
+{
+    var msg = frame.Message.As<TextMessage>();
+}
+```
+
+### 展开规则
+
+`Channels` 是**书写层的便捷写法**，不是新的运行模型：应用配置时每项展开成一条
+`DeviceDescriptor`（`DeviceId = ChannelId`）与一条 `ListenerDescriptor`（`ListenerId = ChannelId`），
+随后走与显式配置**完全相同**的校验、冻结、事务与资源管理路径。
+
+| 规则 | 说明 |
+| --- | --- |
+| 共存 | `Devices` / `Listeners` / `Channels` 三者可同时使用，展开结果合并后统一校验 |
+| 单侧 | `Sender` 或 `Receiver` 为 `null` 表示该侧不存在；两者都空则报 `channel_no_side` |
+| 覆盖 | 侧级 `KindId`/`CodecId`/`KindSettings`/`CodecSettings` 非 `null` 即覆盖通道级值 |
+| 禁用 codec | 侧级 `CodecId = ""`（空字符串）表示该侧**显式不用** codec；`null` 表示继承通道级 |
+| 唯一性 | `ChannelId` 与显式 `DeviceId` 或 `ListenerId` 冲突时报 `device_duplicate` / `listener_duplicate` |
+| 校验不绕过 | 展开后的 kind/codec/settings 仍走原有校验，未知键照旧拒绝 |
+
+### ChannelHandle
+
+句柄本身**不持有资源、不做缓存**：每次调用都按 `ChannelId` 查当前代的链路，
+因此配置热更新、断线重连、入站会话替换后句柄自动指向新链路，不需要重新获取。
+
+| 成员 | 语义 |
+| --- | --- |
+| `IsValid` | 驱动是否仍持有该通道的任一侧 |
+| `HasSender` / `HasReceiver` | 该侧是否存在 |
+| `SenderState` / `SenderEpoch` | 发送侧链路状态与连接代 |
+| `ReceiverPort` / `ReceiverSessionCount` | 接收侧实际端口与当前会话数 |
+| `IsReady` | 有发送侧时需 `Ready`；有接收侧时需至少一个会话 |
+| `SendFrameAsync` | 发送侧写一帧原始载荷（不经 codec） |
+| `SendMessageAsync` | 发送侧写一条业务消息（先 codec 编码）；返回 `SendResult`，不抛异常 |
+| `ExchangeAsync` | 发送侧单在途请求-响应（原始载荷） |
+| `ExchangeMessageAsync` | 发送侧单在途请求-响应（业务消息，收发均过 codec） |
+| `ReceiveAsync` | 接收侧取下一帧；`timeout` 用于等待首个会话出现，超时返回 `null` |
+| `ReplyFrameAsync` / `ReplyMessageAsync` | 向接收侧**所有**活动会话回写，返回成功写出的会话数 |
+| `WaitUntilSenderReadyAsync` | 等待发送侧进入 `Ready` |
+
+- 只配置接收侧时调用 `SendFrameAsync` 等发送 API 抛 `InvalidOperationException`（缺发送侧是编程错误，不静默失败）
+- `SendMessageAsync` / `ReplyMessageAsync` 用返回值表达失败，因为批量下发需要逐条判定
+- 未配置 codec 时 `SendMessageAsync` 返回 `ErrorCode = "no-codec"`，`ExchangeMessageAsync` 返回 `Disposition = NotSent`
+- `PushFrame.Session` 给出该帧所属会话，便于在同一会话上回写
+
+### 与编解码器、分帧器的关系
+
+双通道**不改变**协议层语义：分帧器、`IDeviceKind`、`IPayloadCodec` 全部沿用单通道的注册与配置方式。
+两侧可以共用同一份 `KindId`/`CodecId`（推荐），也可以各自覆盖 —— 例如下发用二进制 codec、
+上报用文本 codec，只需在 `Sender` / `Receiver` 上分别指定。
+
+### 获取通道标识
+
+```csharp
+IReadOnlyList<string> ids = driver.GetChannelIds();   // 仅 Channels 声明的条目
+```
+
+只返回用 `Channels` 声明的条目。手工让一个设备与一个监听共用同一 id 不会算作通道，
+因为它没有「同属一台设备的两条链路」这层语义，`GetChannelIds` 不会把它列出来。

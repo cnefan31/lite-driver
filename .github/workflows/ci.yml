@@ -246,6 +246,29 @@ jobs:
         if: failure()
         run: cat orch.log || true
 
+  channel-sample:
+    name: 双通道示例实跑
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: 构建并运行双通道示例
+        run: |
+          set -e
+          dotnet build samples/LiteDriver.ChannelSample/LiteDriver.ChannelSample.csproj -c Release -warnaserror
+          dotnet samples/LiteDriver.ChannelSample/bin/Release/net10.0/LiteDriver.ChannelSample.dll | tee channel.log
+          grep -q "ALL CHECKS PASSED" channel.log
+
+      - name: 失败时输出日志
+        if: failure()
+        run: cat channel.log || true
+
   sample-host:
     name: 通用主机示例实跑
     runs-on: ubuntu-latest

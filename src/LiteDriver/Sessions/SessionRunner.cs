@@ -186,6 +186,14 @@ internal sealed class SessionRunner
 
         while (true)
         {
+            // 缓冲已清空即无可解析的字节。必须在此中断：某些透传式解码器
+            // （如 PassthroughFrameDecoder）对空输入也返回 Frame，若继续调用
+            // 会退化为「推送空帧」的死循环，既污染业务队列也空耗 CPU。
+            if (_accumulated == 0)
+            {
+                return true;
+            }
+
             var span = _accumulator.AsSpan(0, _accumulated);
             var result = _ctx.Protocol.Decoder.Decode(span, out var consumed, out var frame);
             if (result == FrameDecodeResult.NeedMore)
@@ -449,6 +457,49 @@ internal sealed class SessionRunner
         {
             // 正常停止。
         }
+    }
+
+    /// <summary>
+    /// 用本连接配置的载荷编解码器把业务消息编码成帧载荷，再组帧入队。
+    /// 返回 <c>false</c> 表示该连接未配置 codec、编码失败、队列已满或会话已关闭。
+    /// </summary>
+    internal bool TryEnqueueMessage(PayloadMessage message, out TaskCompletionSource<bool>? sent, out string? error)
+    {
+        sent = null;
+        error = null;
+
+        if (_ctx.IsClosed)
+        {
+            error = "closed";
+            return false;
+        }
+
+        if (_ctx.Codec is null)
+        {
+            // 未配置 codec 时帧载荷即业务字节，调用方应改用 TryEnqueue 或 SendFrameAsync。
+            error = "no-codec";
+            return false;
+        }
+
+        var buffer = new ArrayBufferWriter<byte>(256);
+        try
+        {
+            _ctx.Codec.Encode(message, buffer);
+        }
+        catch (Exception ex)
+        {
+            error = "encode:" + ex.GetType().Name;
+            Emit(DriverEventKind.ProtocolFault, error, 0);
+            return false;
+        }
+
+        if (TryEnqueue(buffer.WrittenSpan, out sent))
+        {
+            return true;
+        }
+
+        error = "queue-full";
+        return false;
     }
 
     /// <summary>把载荷组帧并入写队列。返回 <c>false</c> 表示队列已满或会话已关闭。</summary>

@@ -18,6 +18,7 @@ src/LiteDriver/                核心库，零 NuGet 依赖
   Observability/               事件与观察者
 src/LiteDriver.Hosting/        可选：通用主机与 DI 集成
 src/LiteDriver.Orchestration/  可视化功能编排（基于 NanoServer，拖拽编排 + 热应用）
+samples/LiteDriver.ChannelSample/ 双通道示例：一条连接下发、一条连接上报
 samples/LiteDriver.SampleHost/ 通用主机示例 + 本地模拟设备
 samples/LiteDriver.TestBench/  可视化测试台：双驱动互连 + 协议切换 + 连通断言
 samples/LiteDriver.Orchestration.Sample/ 编排服务宿主样例

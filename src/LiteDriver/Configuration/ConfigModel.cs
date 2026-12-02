@@ -9,6 +9,16 @@ public sealed class DriverConfig
     public DeviceDescriptor[] Devices { get; init; } = [];
 
     public ListenerDescriptor[] Listeners { get; init; } = [];
+
+    /// <summary>
+    /// 双通道配置（可选）。每项同时描述一个主动拨号侧与一个监听接入侧，
+    /// 应用配置时展开为 <see cref="Devices"/> 与 <see cref="Listeners"/> 中同 id 的两条。
+    /// <para>
+    /// 与显式 <see cref="Devices"/> / <see cref="Listeners"/> 完全共存：
+    /// 需要精细控制时照旧写两个数组，需要「一台设备收发两条链路」时用本字段更简洁。
+    /// </para>
+    /// </summary>
+    public ChannelDescriptor[] Channels { get; init; } = [];
 }
 
 /// <summary>一个逻辑设备的配置。<c>KindId</c> 是启动期注册的键，不是 CLR 类型名。</summary>
@@ -151,6 +161,9 @@ public sealed class ListenerDescriptor
 /// <summary>源码生成上下文：核心唯一允许的 JSON 入口。反射式重载在 AOT 下被禁用。</summary>
 [JsonSourceGenerationOptions(PropertyNameCaseInsensitive = true)]
 [JsonSerializable(typeof(DriverConfig))]
+[JsonSerializable(typeof(ChannelDescriptor))]
+[JsonSerializable(typeof(ChannelSenderOptions))]
+[JsonSerializable(typeof(ChannelReceiverOptions))]
 [JsonSerializable(typeof(DeviceDescriptor))]
 [JsonSerializable(typeof(ListenerDescriptor))]
 [JsonSerializable(typeof(EndpointDescriptor))]

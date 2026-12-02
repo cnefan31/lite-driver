@@ -27,6 +27,7 @@ public static class Program
         await CheckPortConflictRollbackAsync();
         await CheckNotReadyCommandAsync();
         await CheckPayloadCodecAsync();
+        await CheckChannelPairAsync();
 
         Console.WriteLine(_failures == 0 ? "ALL CHECKS PASSED" : $"{_failures} CHECK(S) FAILED");
         return _failures == 0 ? 0 : 1;
@@ -258,6 +259,59 @@ public static class Program
         });
         Expect(!bad.Succeeded && bad.Issues.Any(i => i.Code == "codec_unknown"),
             "未注册的 codecId 在配置校验阶段被拒");
+    }
+
+    /// <summary>
+    /// 双通道：一个 ChannelId 同时展开出拨号侧与监听侧，发送走 codec 编码、
+    /// 接收走 codec 解码。这条路径在 AOT 下必须可用——它同时验证了
+    /// 「配置驱动 + 静态工厂 codec」在两个方向上都被保留。
+    /// </summary>
+    private static async Task CheckChannelPairAsync()
+    {
+        await using var fake = new SmokeDevice();
+        fake.Start();
+
+        await using var driver = new LiteDriverBuilder()
+            .RegisterKind("smoke", static ctx => new SmokeKind(ctx))
+            .RegisterCodec("upper", static ctx => new UpperCodec(ctx))
+            .UseObserver(NullDriverObserver.Instance)
+            .Build();
+
+        var start = await driver.StartAsync(new DriverConfig
+        {
+            Channels =
+            [
+                new ChannelDescriptor
+                {
+                    ChannelId = "pair",
+                    KindId = "smoke",
+                    CodecId = "upper",
+                    Sender = new ChannelSenderOptions
+                    {
+                        Endpoints = [new EndpointDescriptor { Host = "127.0.0.1", Port = fake.Port }],
+                        Retry = new RetryOptions { InitialMs = 50, MaxMs = 500, Jitter = 0, ConnectTimeoutMs = 2000 }
+                    },
+                    Receiver = new ChannelReceiverOptions { Host = "127.0.0.1", Port = 0 }
+                }
+            ]
+        });
+
+        Expect(start.Succeeded, "双通道配置展开并启动");
+
+        var channel = driver.GetChannel("pair");
+        Expect(channel.IsValid && channel.HasSender && channel.HasReceiver, "通道句柄同时具备收发两侧");
+        Expect(driver.GetChannelIds().Contains("pair"), "通道标识登记进配置");
+
+        await channel.WaitUntilSenderReadyAsync(TimeSpan.FromSeconds(10));
+        Expect(channel.SenderState == LinkState.Ready, "发送侧进入 Ready");
+
+        using var result = await channel.ExchangeMessageAsync(
+            PayloadMessage.From(new UpperMessage("ping")), TimeSpan.FromSeconds(5));
+        Expect(result.Disposition == CommandDisposition.Executed, "通道上的消息交换返回 Executed");
+        Expect(result.Message.HasValue && result.Message.As<UpperMessage>().Text == "PONG",
+            "通道交换的响应经 codec 解码");
+
+        Expect(channel.ReceiverPort > 0, "接收侧绑定真实端口");
     }
 
     private static void Expect(bool condition, string what)

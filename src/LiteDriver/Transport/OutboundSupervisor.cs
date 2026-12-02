@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Net;
 using System.Net.Sockets;
 using LiteDriver.Configuration;
@@ -491,6 +492,43 @@ internal sealed class OutboundSupervisor : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// 用本设备配置的 codec 把业务消息编码成请求载荷，再做一次单在途交换。
+    /// 未配置 codec 时直接返回 <c>NotSent</c> 且错误码为 <c>no-codec</c>，不猜格式。
+    /// </summary>
+    public async ValueTask<CommandResult> ExchangeMessageAsync(
+        Protocol.PayloadMessage message,
+        TimeSpan? timeout,
+        CancellationToken ct)
+    {
+        var runner = Volatile.Read(ref _current);
+        if (runner is null || State != LinkState.Ready)
+        {
+            return CommandResult.None(CommandDisposition.NotSent, "not-ready", default, _epoch);
+        }
+
+        var codec = runner.Context.Codec;
+        if (codec is null)
+        {
+            return CommandResult.None(CommandDisposition.NotSent, "no-codec", runner.Context.ConnectionId, runner.Context.Epoch);
+        }
+
+        byte[] payload;
+        try
+        {
+            var buffer = new ArrayBufferWriter<byte>(256);
+            codec.Encode(message, buffer);
+            payload = buffer.WrittenSpan.ToArray();
+        }
+        catch (Exception ex)
+        {
+            Emit(DriverEventKind.ProtocolFault, "encode:" + ex.GetType().Name, 0);
+            return CommandResult.None(CommandDisposition.NotSent, "encode-failed", runner.Context.ConnectionId, runner.Context.Epoch);
+        }
+
+        return await ExchangeAsync(payload, timeout, ct).ConfigureAwait(false);
+    }
+
     public async ValueTask SendAsync(ReadOnlyMemory<byte> frame, CancellationToken ct)
     {
         var runner = Volatile.Read(ref _current);
@@ -511,6 +549,40 @@ internal sealed class OutboundSupervisor : IAsyncDisposable
     }
 
     public SessionRunner? Runner => Volatile.Read(ref _current);
+
+    /// <summary>
+    /// 沿当前连接发一条业务消息：先用本设备配置的 <c>codecId</c> 编码，再分帧写出。
+    /// 返回 <see cref="SendResult"/>，不抛异常，便于批量下发时逐条判定。
+    /// </summary>
+    public async ValueTask<SendResult> SendMessageAsync(
+        Protocol.PayloadMessage message,
+        CancellationToken ct)
+    {
+        var runner = Volatile.Read(ref _current);
+        if (runner is null || State != LinkState.Ready)
+        {
+            return SendResult.Fail("not-ready");
+        }
+
+        if (!runner.TryEnqueueMessage(message, out var sent, out var error))
+        {
+            return SendResult.Fail(error ?? "send-failed");
+        }
+
+        if (sent is not null)
+        {
+            try
+            {
+                await sent.Task.WaitAsync(ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or TimeoutException)
+            {
+                return SendResult.Fail("canceled");
+            }
+        }
+
+        return SendResult.Ok(message.HasValue ? 1 : 0);
+    }
 
     public async ValueTask StopAsync()
     {
