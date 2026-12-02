@@ -732,4 +732,143 @@ public sealed class SessionModelTests
         Assert.False(sent.Written);
         Assert.Equal("no-active-connection", sent.ErrorCode);
     }
+
+    [Fact]
+    public async Task Should_DeliverClientChannelFramesToHandler()
+    {
+        // 客户端通道也会收到对端主动推送的帧（不是所有协议都是纯问答），
+        // 这类帧必须同样投递给回调，并带上正确的来源通道标识。
+        var received = new TaskCompletionSource<(string ChannelId, string Text)>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+
+        // 假设备：接受连接后主动发一帧。
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start(4);
+        var peerPort = ((IPEndPoint)listener.LocalEndpoint).Port;
+
+        var peer = Task.Run(async () =>
+        {
+            using var client = await listener.AcceptTcpClientAsync();
+            var stream = client.GetStream();
+            await Task.Delay(600);   // 等客户端进入 Ready
+            var payload = Encoding.ASCII.GetBytes("PUSH");
+            var frame = new byte[2 + payload.Length];
+            frame[0] = (byte)(payload.Length >> 8);
+            frame[1] = (byte)payload.Length;
+            payload.CopyTo(frame, 2);
+            await stream.WriteAsync(frame);
+            await stream.FlushAsync();
+            await Task.Delay(2500);
+        });
+
+        try
+        {
+            await using var session = NewSession(handler: (message, ct) =>
+            {
+                received.TrySetResult((message.ChannelId, Encoding.ASCII.GetString(message.Payload.Span[2..])));
+                return ValueTask.CompletedTask;
+            });
+
+            await session.StartAsync(new SessionDescriptor
+            {
+                SessionId = "cli",
+                KindId = "line-lp",
+                Channels =
+                [
+                    new ChannelDescriptor
+                    {
+                        ChannelId = "dial",
+                        Direction = ChannelDirection.Client,
+                        Endpoints = [new EndpointDescriptor { Host = "127.0.0.1", Port = peerPort }],
+                        Retry = new RetryOptions { InitialMs = 100, MaxMs = 500, Jitter = 0 }
+                    }
+                ]
+            });
+
+            await session.WaitUntilReadyAsync("dial", TimeSpan.FromSeconds(10));
+
+            var result = await received.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Equal("PUSH", result.Text);
+            // 关键：客户端连接也必须带上通道标识，否则按通道回写会失败。
+            Assert.Equal("dial", result.ChannelId);
+        }
+        finally
+        {
+            listener.Stop();
+            await peer.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+    }
+
+    [Fact]
+    public async Task Should_WriteBackOnClientChannelFromHandler()
+    {
+        // 闭环：客户端通道收到帧后，用同一 ChannelId 回写必须成功。
+        var peerGot = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start(4);
+        var peerPort = ((IPEndPoint)listener.LocalEndpoint).Port;
+
+        var peer = Task.Run(async () =>
+        {
+            using var client = await listener.AcceptTcpClientAsync();
+            var stream = client.GetStream();
+            await Task.Delay(600);
+            var payload = Encoding.ASCII.GetBytes("PING");
+            var frame = new byte[2 + payload.Length];
+            frame[0] = (byte)(payload.Length >> 8);
+            frame[1] = (byte)payload.Length;
+            payload.CopyTo(frame, 2);
+            await stream.WriteAsync(frame);
+            await stream.FlushAsync();
+
+            // 读回写
+            var header = new byte[2];
+            await stream.ReadExactlyAsync(header);
+            var length = (header[0] << 8) | header[1];
+            var body = new byte[length];
+            await stream.ReadExactlyAsync(body);
+            peerGot.TrySetResult(Encoding.ASCII.GetString(body));
+        });
+
+        Session? holder = null;
+        try
+        {
+            await using var session = NewSession(handler: async (message, ct) =>
+            {
+                var target = holder;
+                if (target is not null)
+                {
+                    await target.SendFrameAsync(message.ChannelId, message.Payload, ct);
+                }
+            });
+            holder = session;
+
+            await session.StartAsync(new SessionDescriptor
+            {
+                SessionId = "cli",
+                KindId = "line-lp",
+                Channels =
+                [
+                    new ChannelDescriptor
+                    {
+                        ChannelId = "dial",
+                        Direction = ChannelDirection.Client,
+                        Endpoints = [new EndpointDescriptor { Host = "127.0.0.1", Port = peerPort }],
+                        Retry = new RetryOptions { InitialMs = 100, MaxMs = 500, Jitter = 0 }
+                    }
+                ]
+            });
+
+            await session.WaitUntilReadyAsync("dial", TimeSpan.FromSeconds(10));
+
+            // 回写的是原始载荷，经 line-lp 组帧后对端读到「2 字节长度前缀 + PING」。
+            var wire = await peerGot.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.EndsWith("PING", wire);
+        }
+        finally
+        {
+            listener.Stop();
+            await peer.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+    }
 }

@@ -590,6 +590,7 @@ public sealed class Session : IAsyncDisposable, IDisposable
 
         while (!_lifetime.IsCancellationRequested)
         {
+            // 服务端通道：可能同时有多条连接。
             foreach (var server in _servers.Values)
             {
                 foreach (var connection in server.SnapshotSessions())
@@ -601,6 +602,18 @@ public sealed class Session : IAsyncDisposable, IDisposable
 
                     tracked[connection] = Task.Run(() => PumpConnectionAsync(connection));
                 }
+            }
+
+            // 客户端通道：对端主动推来的帧同样要投递给业务（不是所有协议都是纯问答）。
+            foreach (var client in _clients.Values)
+            {
+                var connection = client.Current;
+                if (connection is null || tracked.ContainsKey(connection))
+                {
+                    continue;
+                }
+
+                tracked[connection] = Task.Run(() => PumpConnectionAsync(connection));
             }
 
             // 清理已结束连接的读取任务。
@@ -710,8 +723,11 @@ public sealed class Session : IAsyncDisposable, IDisposable
     private void EmitEvent(SessionEvent e)
     {
         // 连接建立或结束都唤醒分发泵：建立时接管新连接，结束时回收已完成的读任务。
-        // 放行失败只可能是计数溢出，忽略即可。
-        if (e.Kind is SessionEventKind.ConnectionAccepted or SessionEventKind.ConnectionClosed)
+        // 客户端通道建连发出的是 Ready（不是 ConnectionAccepted），必须一并覆盖，
+        // 否则客户端方向上对端主动推来的帧永远没有泵去消费。
+        if (e.Kind is SessionEventKind.ConnectionAccepted
+            or SessionEventKind.ConnectionClosed
+            or SessionEventKind.Ready)
         {
             try
             {

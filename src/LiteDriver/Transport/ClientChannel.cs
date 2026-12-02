@@ -332,6 +332,8 @@ internal sealed class ClientChannel : IAsyncDisposable
             }
         }
 
+        // 参数顺序是 (sessionId, channelId)：客户端连接也要带上通道标识，
+        // 否则会话消息拿不到来源通道，回写与其他按通道定位的能力全部失效。
         var ctx = new ConnectionContext(
             connectionId,
             epoch,
@@ -339,8 +341,8 @@ internal sealed class ClientChannel : IAsyncDisposable
             protocol,
             _limits,
             _time,
+            _session.SessionId,
             _channel.ChannelId,
-            null,
             ConnectionDirection.Client,
             _session.KindId,
             codec);
