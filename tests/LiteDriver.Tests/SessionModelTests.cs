@@ -516,4 +516,86 @@ public sealed class SessionModelTests
         await Task.Delay(600);
         Assert.Equal(dialCount, peer.Connections);
     }
+
+    [Fact]
+    public async Task Should_KeepDeliveringAfterHandlerThrows()
+    {
+        // 文档承诺：回调抛异常记为 ObserverFault，不拆链、不影响后续消息。
+        // 若实现让异常冒到读泵外，该连接后续帧会全部丢失。
+        var delivered = new List<string>();
+        var both = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var metrics = new SessionMetrics();
+
+        var catalog = new SessionCatalog()
+            .RegisterKind("line-lp", static ctx => new LineDeviceKind(ctx))
+            .UseObserver(metrics)
+            .OnMessage((message, ct) =>
+            {
+                var text = Encoding.ASCII.GetString(message.Payload.Span[2..]);
+
+                lock (delivered)
+                {
+                    delivered.Add(text);
+                    if (delivered.Count >= 2)
+                    {
+                        both.TrySetResult();
+                    }
+                }
+
+                // 第一条就抛异常，第二条仍必须被投递。
+                if (text == "FIRST")
+                {
+                    throw new InvalidOperationException("handler boom");
+                }
+
+                return ValueTask.CompletedTask;
+            });
+
+        await using var session = catalog.Build();
+        await session.StartAsync(new SessionDescriptor
+        {
+            SessionId = "handler-throw",
+            KindId = "line-lp",
+            Channels =
+            [
+                new ChannelDescriptor
+                {
+                    ChannelId = "report", Direction = ChannelDirection.Server, Host = "127.0.0.1", Port = 0
+                }
+            ]
+        });
+
+        var port = session.GetBoundPort("report");
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, port);
+
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (DateTime.UtcNow < deadline && session.GetConnectionCount("report") == 0)
+        {
+            await Task.Delay(20);
+        }
+
+        var stream = client.GetStream();
+        var first = new byte[] { 0, 5, (byte)'F', (byte)'I', (byte)'R', (byte)'S', (byte)'T' };
+        var second = new byte[] { 0, 6, (byte)'S', (byte)'E', (byte)'C', (byte)'O', (byte)'N', (byte)'D' };
+        await stream.WriteAsync(first);
+        await stream.FlushAsync();
+
+        // 两条帧之间留出间隔：若实现让回调异常终止读泵，
+        // 第二条就不会被投递，本用例才能真实暴露该缺陷。
+        await Task.Delay(150);
+        await stream.WriteAsync(second);
+        await stream.FlushAsync();
+
+        // 第二条必须送达：不能因为第一条抛异常就丢掉整条连接的读泵。
+        await both.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        lock (delivered)
+        {
+            Assert.Equal(["FIRST", "SECOND"], delivered.ToArray());
+        }
+
+        // 异常应被记为 ObserverFault，而不是静默吞掉。
+        Assert.True(metrics.CountOf(SessionEventKind.ObserverFault) >= 1, "回调异常应记 ObserverFault");
+    }
 }

@@ -30,6 +30,12 @@ public sealed class Session : IAsyncDisposable, IDisposable
     private readonly SessionMessageHandler? _handler;
     private CancellationTokenSource _lifetime = new();
     private readonly SemaphoreSlim _lifecycleGate = new(1, 1);
+
+    /// <summary>
+    /// 分发泵的唤醒信号：服务端通道接受新连接时释放一次，
+    /// 使泵无需定时轮询即可立刻接管新连接。
+    /// </summary>
+    private readonly SemaphoreSlim _connectionSignal = new(0, int.MaxValue);
     private readonly Dictionary<string, ClientChannel> _clients = new(StringComparer.Ordinal);
     private readonly Dictionary<string, ServerChannel> _servers = new(StringComparer.Ordinal);
     private readonly List<string> _channelOrder = [];
@@ -387,7 +393,8 @@ public sealed class Session : IAsyncDisposable, IDisposable
 
             try
             {
-                await Task.Delay(TimeSpan.FromMilliseconds(20), _time, cancellationToken).ConfigureAwait(false);
+                // 有界等待：间隔放宽到 50ms 以减少空转，deadline 仍保证及时返回。
+                await Task.Delay(TimeSpan.FromMilliseconds(50), _time, cancellationToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -455,7 +462,7 @@ public sealed class Session : IAsyncDisposable, IDisposable
                 return;
             }
 
-            await Task.Delay(TimeSpan.FromMilliseconds(20), _time, cancellationToken).ConfigureAwait(false);
+            await Task.Delay(TimeSpan.FromMilliseconds(50), _time, cancellationToken).ConfigureAwait(false);
         }
 
         throw new TimeoutException($"通道 '{channelId}' 在 {timeout} 内未进入 Ready（当前 {client.State}）");
@@ -557,9 +564,11 @@ public sealed class Session : IAsyncDisposable, IDisposable
                 }
             }
 
+            // 无新连接时阻塞等待信号，不做定时轮询：
+            // 空闲会话不该每 20ms 醒一次。
             try
             {
-                await Task.Delay(TimeSpan.FromMilliseconds(20), _time, _lifetime.Token).ConfigureAwait(false);
+                await _connectionSignal.WaitAsync(_lifetime.Token).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -604,6 +613,17 @@ public sealed class Session : IAsyncDisposable, IDisposable
                         await _handler(message, _lifetime.Token).ConfigureAwait(false);
                     }
                 }
+                catch (OperationCanceledException) when (_lifetime.IsCancellationRequested)
+                {
+                    // 会话停机，退出读泵。
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    // 业务回调抛出的异常不得终止本条连接的读泵：
+                    // 否则该连接后续收到的帧会全部丢失，与文档承诺相悖。
+                    Emit(SessionEventKind.ObserverFault, "handler:" + ex.GetType().Name);
+                }
                 finally
                 {
                     frame.Dispose();
@@ -620,10 +640,36 @@ public sealed class Session : IAsyncDisposable, IDisposable
             // 业务回调抛出的异常不得影响其它连接。
             Emit(SessionEventKind.ObserverFault, "handler:" + ex.GetType().Name);
         }
+        finally
+        {
+            // 主动唤醒一次，让分发泵回收本连接已完成的读任务。
+            try
+            {
+                _connectionSignal.Release();
+            }
+            catch (SemaphoreFullException)
+            {
+                // 计数已满，泵迟早会走到回收逻辑。
+            }
+        }
     }
 
     private void EmitEvent(SessionEvent e)
     {
+        // 连接建立或结束都唤醒分发泵：建立时接管新连接，结束时回收已完成的读任务。
+        // 放行失败只可能是计数溢出，忽略即可。
+        if (e.Kind is SessionEventKind.ConnectionAccepted or SessionEventKind.ConnectionClosed)
+        {
+            try
+            {
+                _connectionSignal.Release();
+            }
+            catch (SemaphoreFullException)
+            {
+                // 计数已满，泵迟早会处理到这条连接。
+            }
+        }
+
         try
         {
             _observer.OnEvent(e);
