@@ -288,7 +288,8 @@ jobs:
         run: |
           set -e
           dotnet samples/LiteDriver.SampleHost/bin/Release/net10.0/LiteDriver.SampleHost.dll | tee sample.log
+          grep -q "SessionStarted" sample.log
           grep -q "交换结果 Executed" sample.log
           grep -q "重连成功" sample.log
-          grep -q "删除设备：Applied" sample.log
+          grep -q "SessionStopped" sample.log
           grep -q "已停机" sample.log
