@@ -267,7 +267,7 @@ await session.SendMessageAsync(PayloadMessage.From(new TextMessage("setpoint=42"
 
 ## 示例
 
-- [samples/LiteDriver.ChannelSample](./samples/LiteDriver.ChannelSample) —— **双通道示例**：一台设备两条连接，一条下发命令、一条上报数据，收发走同一个 `ChannelHandle`
+- [samples/LiteDriver.ChannelSample](./samples/LiteDriver.ChannelSample) —— **多通道示例**：一个 `Session` 内两条连接，一条下发命令、一条上报数据，收发都走这个 Session
 - [samples/LiteDriver.SampleHost](./samples/LiteDriver.SampleHost) —— 通用主机 + 本地模拟设备，演示建连、交换、断链重连、运行期增删改与优雅停机
 - [samples/LiteDriver.TestBench](./samples/LiteDriver.TestBench) —— **可视化测试台**：同屏运行客户端驱动与服务端驱动，两者互连做连通测试，可切换协议快速验证自定义帧格式
 - [samples/LiteDriver.Orchestration.Sample](./samples/LiteDriver.Orchestration.Sample) —— **功能编排**宿主样例：拖拽编排客户端/服务端/协议并热应用

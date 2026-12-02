@@ -1,0 +1,471 @@
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using LiteDriver.Configuration;
+using LiteDriver.Observability;
+using LiteDriver.SampleHost;
+using Xunit;
+
+namespace LiteDriver.Tests;
+
+/// <summary>
+/// Session 模型的契约测试：通道方向自由组合、Session 之间完全独立、
+/// 无全局端口仲裁、回调投递语义。
+/// <para>
+/// 这些是模型本身的承诺，与具体协议无关，故与 <see cref="LoopbackIntegrationTests"/>
+/// 里的稳健性不变量分开。
+/// </para>
+/// </summary>
+public sealed class SessionModelTests
+{
+    private static Session NewSession(ISessionObserver? observer = null, SessionMessageHandler? handler = null)
+    {
+        var catalog = new SessionCatalog()
+            .RegisterKind("line-lp", static ctx => new LineDeviceKind(ctx))
+            .UseObserver(observer ?? NullSessionObserver.Instance);
+
+        if (handler is not null)
+        {
+            catalog.OnMessage(handler);
+        }
+
+        return catalog.Build();
+    }
+
+    /// <summary>一个只统计连接数的对端，用于验证客户端通道真的连上了。</summary>
+    private sealed class CountingPeer : IAsyncDisposable
+    {
+        private readonly TcpListener _listener;
+        private readonly CancellationTokenSource _cts = new();
+        private Task? _loop;
+        private int _connections;
+
+        public CountingPeer() => _listener = new TcpListener(IPAddress.Loopback, 0);
+
+        public int Port { get; private set; }
+
+        public int Connections => Volatile.Read(ref _connections);
+
+        public void Start()
+        {
+            _listener.Start(8);
+            Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+            _loop = Task.Run(AcceptAsync);
+        }
+
+        private async Task AcceptAsync()
+        {
+            try
+            {
+                while (!_cts.IsCancellationRequested)
+                {
+                    var client = await _listener.AcceptTcpClientAsync(_cts.Token).ConfigureAwait(false);
+                    Interlocked.Increment(ref _connections);
+                    _ = Task.Run(async () =>
+                    {
+                        using (client)
+                        {
+                            try
+                            {
+                                await Task.Delay(Timeout.Infinite, _cts.Token).ConfigureAwait(false);
+                            }
+                            catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException)
+                            {
+                                // 停止路径。
+                            }
+                        }
+                    });
+                }
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException or SocketException)
+            {
+                // 停止路径。
+            }
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            _cts.Cancel();
+            _listener.Stop();
+            if (_loop is not null)
+            {
+                try
+                {
+                    await _loop.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is TimeoutException or OperationCanceledException or AggregateException)
+                {
+                    // 停止超时属预期。
+                }
+            }
+
+            _cts.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task Should_SupportClientOnlySession()
+    {
+        await using var peer = new CountingPeer();
+        peer.Start();
+
+        await using var session = NewSession();
+        var start = await session.StartAsync(new SessionDescriptor
+        {
+            SessionId = "c-only",
+            KindId = "line-lp",
+            Channels =
+            [
+                new ChannelDescriptor
+                {
+                    ChannelId = "dial",
+                    Direction = ChannelDirection.Client,
+                    Endpoints = [new EndpointDescriptor { Host = "127.0.0.1", Port = peer.Port }],
+                    Retry = new RetryOptions { InitialMs = 100, MaxMs = 500, Jitter = 0 }
+                }
+            ]
+        });
+
+        Assert.True(start.Succeeded, start.Describe());
+        await session.WaitUntilReadyAsync("dial", TimeSpan.FromSeconds(10));
+
+        Assert.Single(session.ChannelIds);
+        Assert.Equal(LinkState.Ready, session.GetChannelState("dial"));
+        Assert.Equal(1, peer.Connections);
+        // 客户端通道不监听，没有绑定端口。
+        Assert.Equal(0, session.GetBoundPort("dial"));
+    }
+
+    [Fact]
+    public async Task Should_SupportServerOnlySession()
+    {
+        await using var session = NewSession();
+        var start = await session.StartAsync(new SessionDescriptor
+        {
+            SessionId = "s-only",
+            KindId = "line-lp",
+            Channels =
+            [
+                new ChannelDescriptor
+                {
+                    ChannelId = "listen",
+                    Direction = ChannelDirection.Server,
+                    Host = "127.0.0.1",
+                    Port = 0
+                }
+            ]
+        });
+
+        Assert.True(start.Succeeded, start.Describe());
+        Assert.True(session.GetBoundPort("listen") > 0);
+        Assert.Equal(0, session.GetConnectionCount("listen"));
+    }
+
+    [Fact]
+    public async Task Should_SupportTwoClientChannelsInOneSession()
+    {
+        // 方向自由组合：同一 Session 内两条客户端通道，各自连不同对端。
+        await using var peerA = new CountingPeer();
+        peerA.Start();
+        await using var peerB = new CountingPeer();
+        peerB.Start();
+
+        await using var session = NewSession();
+        var start = await session.StartAsync(new SessionDescriptor
+        {
+            SessionId = "dual-client",
+            KindId = "line-lp",
+            DefaultWriteChannelId = "a",
+            Channels =
+            [
+                new ChannelDescriptor
+                {
+                    ChannelId = "a",
+                    Direction = ChannelDirection.Client,
+                    Endpoints = [new EndpointDescriptor { Host = "127.0.0.1", Port = peerA.Port }],
+                    Retry = new RetryOptions { InitialMs = 100, MaxMs = 500, Jitter = 0 }
+                },
+                new ChannelDescriptor
+                {
+                    ChannelId = "b",
+                    Direction = ChannelDirection.Client,
+                    Endpoints = [new EndpointDescriptor { Host = "127.0.0.1", Port = peerB.Port }],
+                    Retry = new RetryOptions { InitialMs = 100, MaxMs = 500, Jitter = 0 }
+                }
+            ]
+        });
+
+        Assert.True(start.Succeeded, start.Describe());
+        await session.WaitUntilReadyAsync("a", TimeSpan.FromSeconds(10));
+        await session.WaitUntilReadyAsync("b", TimeSpan.FromSeconds(10));
+
+        Assert.Equal(2, session.ChannelIds.Count);
+        Assert.Equal("a", session.DefaultWriteChannelId);
+        Assert.Equal(1, peerA.Connections);
+        Assert.Equal(1, peerB.Connections);
+    }
+
+    [Fact]
+    public async Task Should_SupportTwoServerChannelsInOneSession()
+    {
+        // 同一 Session 内两条服务端通道，各绑一个系统分配端口。
+        await using var session = NewSession();
+        var start = await session.StartAsync(new SessionDescriptor
+        {
+            SessionId = "dual-server",
+            KindId = "line-lp",
+            Channels =
+            [
+                new ChannelDescriptor
+                {
+                    ChannelId = "p1", Direction = ChannelDirection.Server, Host = "127.0.0.1", Port = 0
+                },
+                new ChannelDescriptor
+                {
+                    ChannelId = "p2", Direction = ChannelDirection.Server, Host = "127.0.0.1", Port = 0
+                }
+            ]
+        });
+
+        Assert.True(start.Succeeded, start.Describe());
+        var port1 = session.GetBoundPort("p1");
+        var port2 = session.GetBoundPort("p2");
+        Assert.True(port1 > 0 && port2 > 0);
+        Assert.NotEqual(port1, port2);
+    }
+
+    [Fact]
+    public async Task Should_KeepSessionsIndependentWhenOneFails()
+    {
+        // 无全局仲裁的直接证据：一个 Session 绑定端口失败，不影响另一个正常服务。
+        await using var occupied = new CountingPeer();
+        occupied.Start();
+
+        await using var healthy = NewSession();
+        var healthyStart = await healthy.StartAsync(new SessionDescriptor
+        {
+            SessionId = "healthy",
+            KindId = "line-lp",
+            Channels =
+            [
+                new ChannelDescriptor
+                {
+                    ChannelId = "listen", Direction = ChannelDirection.Server, Host = "127.0.0.1", Port = 0
+                }
+            ]
+        });
+        Assert.True(healthyStart.Succeeded, healthyStart.Describe());
+        var healthyPort = healthy.GetBoundPort("listen");
+        Assert.True(healthyPort > 0);
+
+        await using var broken = NewSession();
+        var brokenStart = await broken.StartAsync(new SessionDescriptor
+        {
+            SessionId = "broken",
+            KindId = "line-lp",
+            Channels =
+            [
+                // 抢已被占用的端口，必然失败。
+                new ChannelDescriptor
+                {
+                    ChannelId = "listen", Direction = ChannelDirection.Server,
+                    Host = "127.0.0.1", Port = occupied.Port
+                }
+            ]
+        });
+
+        Assert.False(brokenStart.Succeeded);
+        Assert.Contains(brokenStart.Issues, i => i.Code == "channel_bind_failed");
+        Assert.Equal(RunState.Created, broken.State);
+
+        // 失败的 Session 没有牵连健康的那个：端口仍可连、状态仍 Running。
+        Assert.Equal(RunState.Running, healthy.State);
+        using var probe = new TcpClient();
+        await probe.ConnectAsync(IPAddress.Loopback, healthyPort).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(probe.Connected);
+    }
+
+    [Fact]
+    public async Task Should_NotShareLimitsBetweenSessions()
+    {
+        // 每个 Session 自带一份上限：一个 Session 的帧长上限不影响另一个。
+        await using var small = NewSession();
+        var smallStart = await small.StartAsync(new SessionDescriptor
+        {
+            SessionId = "small",
+            KindId = "line-lp",
+            Limits = new SessionLimits { MaxFrameSize = 1024 },
+            Channels =
+            [
+                new ChannelDescriptor
+                {
+                    ChannelId = "listen", Direction = ChannelDirection.Server, Host = "127.0.0.1", Port = 0
+                }
+            ]
+        });
+
+        await using var large = NewSession();
+        var largeStart = await large.StartAsync(new SessionDescriptor
+        {
+            SessionId = "large",
+            KindId = "line-lp",
+            Limits = new SessionLimits { MaxFrameSize = 1024 * 1024 },
+            Channels =
+            [
+                new ChannelDescriptor
+                {
+                    ChannelId = "listen", Direction = ChannelDirection.Server, Host = "127.0.0.1", Port = 0
+                }
+            ]
+        });
+
+        Assert.True(smallStart.Succeeded, smallStart.Describe());
+        Assert.True(largeStart.Succeeded, largeStart.Describe());
+        Assert.Equal(1024, small.Limits.MaxFrameSize);
+        Assert.Equal(1024 * 1024, large.Limits.MaxFrameSize);
+    }
+
+    [Fact]
+    public async Task Should_DeliverInboundMessagesToHandlerWithChannelId()
+    {
+        // 回调模型：消息推给业务，并标明来源通道。
+        var received = new TaskCompletionSource<(string ChannelId, string Text)>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+
+        await using var session = NewSession(handler: (message, ct) =>
+        {
+            received.TrySetResult((message.ChannelId, Encoding.ASCII.GetString(message.Payload.Span[2..])));
+            return ValueTask.CompletedTask;
+        });
+
+        await session.StartAsync(new SessionDescriptor
+        {
+            SessionId = "cb",
+            KindId = "line-lp",
+            Channels =
+            [
+                new ChannelDescriptor
+                {
+                    ChannelId = "report", Direction = ChannelDirection.Server, Host = "127.0.0.1", Port = 0
+                }
+            ]
+        });
+
+        var port = session.GetBoundPort("report");
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, port);
+
+        // 等连接登记后再写，避免数据早于会话上下文到达。
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (DateTime.UtcNow < deadline && session.GetConnectionCount("report") == 0)
+        {
+            await Task.Delay(20);
+        }
+
+        var stream = client.GetStream();
+        await stream.WriteAsync(new byte[] { 0, 4, (byte)'P', (byte)'I', (byte)'N', (byte)'G' });
+        await stream.FlushAsync();
+
+        var result = await received.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal("report", result.ChannelId);
+        Assert.Equal("PING", result.Text);
+    }
+
+    [Fact]
+    public async Task Should_ReplyOnTheConnectionThatDeliveredTheMessage()
+    {
+        // SessionReply 必须回写到「收到消息的那条连接」，业务不必自己找连接。
+        await using var session = NewSession(handler: async (message, ct) =>
+            await message.Reply.SendFrameAsync("PONG"u8.ToArray(), ct));
+
+        await session.StartAsync(new SessionDescriptor
+        {
+            SessionId = "reply",
+            KindId = "line-lp",
+            Channels =
+            [
+                new ChannelDescriptor
+                {
+                    ChannelId = "report", Direction = ChannelDirection.Server, Host = "127.0.0.1", Port = 0
+                }
+            ]
+        });
+
+        var port = session.GetBoundPort("report");
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, port);
+
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (DateTime.UtcNow < deadline && session.GetConnectionCount("report") == 0)
+        {
+            await Task.Delay(20);
+        }
+
+        var stream = client.GetStream();
+        await stream.WriteAsync(new byte[] { 0, 4, (byte)'P', (byte)'I', (byte)'N', (byte)'G' });
+        await stream.FlushAsync();
+
+        // 对端应收到服务端回写的 PONG。
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var header = new byte[2];
+        await stream.ReadExactlyAsync(header, cts.Token);
+        var length = (header[0] << 8) | header[1];
+        var payload = new byte[length];
+        await stream.ReadExactlyAsync(payload, cts.Token);
+        Assert.Equal("PONG", Encoding.ASCII.GetString(payload));
+    }
+
+    [Fact]
+    public async Task Should_KeepOneSessionHealthyWhenAnotherStops()
+    {
+        await using var peerA = new CountingPeer();
+        peerA.Start();
+        await using var peerB = new CountingPeer();
+        peerB.Start();
+
+        var sessionA = NewSession();
+        var sessionB = NewSession();
+
+        await sessionA.StartAsync(new SessionDescriptor
+        {
+            SessionId = "a",
+            KindId = "line-lp",
+            Channels =
+            [
+                new ChannelDescriptor
+                {
+                    ChannelId = "dial", Direction = ChannelDirection.Client,
+                    Endpoints = [new EndpointDescriptor { Host = "127.0.0.1", Port = peerA.Port }],
+                    Retry = new RetryOptions { InitialMs = 100, MaxMs = 500, Jitter = 0 }
+                }
+            ]
+        });
+        await sessionB.StartAsync(new SessionDescriptor
+        {
+            SessionId = "b",
+            KindId = "line-lp",
+            Channels =
+            [
+                new ChannelDescriptor
+                {
+                    ChannelId = "dial", Direction = ChannelDirection.Client,
+                    Endpoints = [new EndpointDescriptor { Host = "127.0.0.1", Port = peerB.Port }],
+                    Retry = new RetryOptions { InitialMs = 100, MaxMs = 500, Jitter = 0 }
+                }
+            ]
+        });
+
+        await sessionA.WaitUntilReadyAsync("dial", TimeSpan.FromSeconds(10));
+        await sessionB.WaitUntilReadyAsync("dial", TimeSpan.FromSeconds(10));
+
+        // 停掉 A，B 必须完全不受影响。
+        await sessionA.DisposeAsync();
+        await Task.Delay(300);
+
+        Assert.Equal(RunState.Running, sessionB.State);
+        Assert.Equal(LinkState.Ready, sessionB.GetChannelState("dial"));
+        Assert.Equal(1, peerB.Connections);
+
+        await sessionB.DisposeAsync();
+    }
+}

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""测试台端到端验证：逐协议启动双驱动并断言连通测试全通过。"""
+"""测试台端到端验证：逐协议启动两个会话并断言连通测试全通过。"""
 import json
 import sys
 import urllib.request

@@ -190,7 +190,7 @@ builder.RegisterKind("delimited", ctx => new DelimitedKind(ctx), DelimitedKind.V
 `channel_duplicate`、`endpoints_empty`、`channel_port_range`、
 `default_write_channel_missing`、`default_write_channel_not_writable`。
 
-### 双通道示例：一条下发、一条上报
+### 多通道示例：一条下发、一条上报
 
 ```csharp
 new SessionDescriptor

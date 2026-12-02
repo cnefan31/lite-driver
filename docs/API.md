@@ -62,6 +62,16 @@ await using var session = catalog.Build();
 
 启动失败时 Session 回到 `Created`，不留下半启动资源。
 
+### 模型契约
+
+| 契约 | 说明 |
+| --- | --- |
+| 方向自由组合 | 通道可以是任意条、任意方向：全 Client、全 Server、混合皆可 |
+| 完全独立 | Session 之间无共享状态、无全局注册表、无进程级共享上限 |
+| 无全局仲裁 | 两个 Session 抢同一端口由 OS `bind` 直接报错，本库不预先登记 |
+| 失败隔离 | 一个 Session 启动失败或停止，不影响其它 Session |
+| 连接自维护 | 建连、重连、监听、接受、拆链全在 Session 内部完成 |
+
 ---
 
 ## 三、发送与接收

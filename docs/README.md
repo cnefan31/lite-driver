@@ -20,7 +20,7 @@ src/LiteDriver.Hosting/        可选：通用主机与 DI 集成（AddSession�
 src/LiteDriver.Orchestration/  可视化功能编排（基于 NanoServer，拖拽编排 + 热应用）
 samples/LiteDriver.ChannelSample/ 多通道示例：一个 Session 内一条下发、一条上报
 samples/LiteDriver.SampleHost/ 通用主机示例 + 本地模拟设备
-samples/LiteDriver.TestBench/  可视化测试台：双驱动互连 + 协议切换 + 连通断言
+samples/LiteDriver.TestBench/  可视化测试台：两个会话互连 + 协议切换 + 连通断言
 samples/LiteDriver.Orchestration.Sample/ 编排服务宿主样例
 tests/LiteDriver.Tests/        单元与环回集成测试
 tests/LiteDriver.AotSmoke/     NativeAOT 原生二进制 smoke（零依赖核心）

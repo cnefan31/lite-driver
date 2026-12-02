@@ -7,7 +7,7 @@ namespace LiteDriver.TestBench.Protocols;
 
 /// <summary>
 /// 测试台协议目录中的一项。每个协议同时提供客户端侧与服务端侧的 kindId，
-/// 两者帧格式约定相同，便于在测试台里让「客户端驱动」与「服务端驱动」互连。
+/// 两者帧格式约定相同，便于在测试台里让「客户端会话」与「服务端会话」互连。
 /// </summary>
 public sealed record ProtocolDescriptor(
     string Id,
@@ -361,7 +361,7 @@ public sealed class MbapFrameEncoder : IFrameEncoder
 /// </summary>
 public static class DelimitedTestKind
 {
-    /// <summary>注册进驱动的工厂（标记固定在注册时）。</summary>
+    /// <summary>注册进会话的工厂（标记固定在注册时）。</summary>
     public static Func<ProtocolContext, IDeviceKind> Factory { get; } =
         DelimitedKind.CreateFactory("02", "03");
 }

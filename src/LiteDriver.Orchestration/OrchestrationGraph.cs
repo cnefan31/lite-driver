@@ -302,7 +302,7 @@ public sealed record NodeStatus(
     int Port,
     string? Detail);
 
-/// <summary>事件流条目（驱动内部 struct 不直接对外序列化）。</summary>
+/// <summary>事件流条目（会话内部 struct 不直接对外序列化）。</summary>
 public sealed record EventEntry(
     string Kind,
     string Direction,

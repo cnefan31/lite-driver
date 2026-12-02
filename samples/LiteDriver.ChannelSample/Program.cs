@@ -10,7 +10,7 @@ namespace LiteDriver.ChannelSample;
 /// <summary>
 /// 双通道示例：一台"设备"用两条 TCP 连接，一条接收命令、一条上报数据。
 /// <para>
-/// 驱动侧只创建一个 <see cref="Session"/>：它内部持有帧解析器、编解码器与两条通道，
+/// 示例侧只创建一个 <see cref="Session"/>：它内部持有帧解析器、编解码器与两条通道，
 /// 业务只通过这个 Session 收发消息。两条连接都由 Session 自己维护。
 /// </para>
 /// </summary>

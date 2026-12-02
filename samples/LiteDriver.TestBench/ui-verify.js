@@ -73,7 +73,7 @@ async function waitForPage() {
   }))()`);
   console.log('初始状态:', JSON.stringify(initial));
 
-  // 2) 点击启动双驱动
+  // 2) 点击启动两个会话
   await evaluate(`document.getElementById('btn-start').click()`);
   await sleep(4000);
   const afterStart = await evaluate(`(() => ({

@@ -87,7 +87,7 @@ public readonly struct SessionEvent
 }
 
 /// <summary>
-/// 驱动唯一观测出口。实现方抛出异常不会影响驱动运行，但会被记录为 <see cref="SessionEventKind.ObserverFault"/>。
+/// Session 的唯一观测出口。实现方抛出异常不会影响运行，但会被记录为 <see cref="SessionEventKind.ObserverFault"/>。
 /// </summary>
 public interface ISessionObserver
 {

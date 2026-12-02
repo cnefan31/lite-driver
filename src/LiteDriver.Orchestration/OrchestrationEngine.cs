@@ -16,7 +16,7 @@ public sealed record CodecRegistration(
 /// <summary>宿主注册的变换器 / 处理器 / 出口，仅用于编排页面选择与校验存在性。</summary>
 public sealed record ComponentRegistration(string Id, string DisplayName, string Description);
 
-/// <summary>宿主注册的协议种类。编排引擎据此构造驱动并校验 kindSettings。</summary>
+/// <summary>宿主注册的协议种类。编排引擎据此构造会话并校验 kindSettings。</summary>
 public sealed record ProtocolRegistration(
     string KindId,
     string DisplayName,
@@ -111,7 +111,7 @@ public sealed class OrchestrationEngine : IAsyncDisposable, INodeTypeCatalogView
 
     /// <summary>
     /// 应用编排图：编译 → 校验 → 热应用。成功后才更新已保存的图。
-    /// 失败时驱动保持上一次成功的配置继续服务。
+    /// 失败时会话保持上一次成功的配置继续服务。
     /// </summary>
     public async ValueTask<ApplyReport> ApplyAsync(OrchestrationGraph graph, CancellationToken ct = default)
     {

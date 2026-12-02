@@ -331,7 +331,7 @@ public sealed class PayloadCodecTests
                         {
                             // 持续应答而不是回完一包就挂断。
                             // 真实设备不会一问一答后立刻断链；若这里回完即关闭，
-                            // 驱动读到响应与读到 FIN 的先后就取决于调度，
+                            // 库读到响应与读到 FIN 的先后就取决于调度，
                             // 在高负载下会让响应被拆链路径判成 Unknown——那是测试
                             // 建模失真的产物，不是被测行为。
                             while (!_cts.IsCancellationRequested)

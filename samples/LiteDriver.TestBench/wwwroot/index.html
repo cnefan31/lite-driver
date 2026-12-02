@@ -60,7 +60,7 @@
 <div class="wrap">
   <header>
     <h1>LiteDriver 测试台</h1>
-    <span class="sub">同时配置客户端驱动与服务端驱动，验证两种模式连通性，并快速切换自定义协议</span>
+    <span class="sub">同时配置客户端会话与服务端会话，验证两种模式连通性，并快速切换自定义协议</span>
   </header>
 
   <div class="pills">
@@ -75,7 +75,7 @@
 
   <div class="grid">
     <div class="card">
-      <h2><span class="role">客户端驱动</span> 主动拨号</h2>
+      <h2><span class="role">客户端会话</span> 主动拨号</h2>
       <p class="hint">出站模式：由本端主动连接服务端，支持断线重连与单在途命令。</p>
       <label for="cli-proto">协议</label>
       <select id="cli-proto"></select>
@@ -83,7 +83,7 @@
     </div>
 
     <div class="card">
-      <h2><span class="role srv">服务端驱动</span> 监听接入</h2>
+      <h2><span class="role srv">服务端会话</span> 监听接入</h2>
       <p class="hint">入站模式：监听端口、接受连接、为每条连接建立独立会话。</p>
       <label for="srv-proto">协议</label>
       <select id="srv-proto"></select>
@@ -94,7 +94,7 @@
 
     <div class="card full">
       <div class="row" style="margin-top:0">
-        <button class="primary" id="btn-start">启动双驱动</button>
+        <button class="primary" id="btn-start">启动两个会话</button>
         <button id="btn-stop">停止</button>
         <button id="btn-conn">运行连通测试</button>
       </div>
@@ -110,7 +110,7 @@
 
     <div class="card full">
       <h2>事件流水</h2>
-      <p class="hint">来自两个驱动的真实事件（最近 200 条）。</p>
+      <p class="hint">来自两个会话的真实事件（最近 200 条）。</p>
       <div class="log" id="log">（暂无事件）</div>
     </div>
   </div>
@@ -194,7 +194,7 @@ async function refreshStatus(){
 
 $('btn-start').onclick = async () => {
   const port = parseInt($('port').value || '0', 10);
-  banner('正在启动双驱动…', 'info');
+  banner('正在启动两个会话…', 'info');
   try{
     const s = await api('/api/start', {
       clientProtocolId: $('cli-proto').value,
@@ -211,7 +211,7 @@ $('btn-stop').onclick = async () => {
   try{
     const s = await api('/api/stop', {});
     renderStatus(s);
-    banner('已停止两个驱动', 'info');
+    banner('已停止两个会话', 'info');
   }catch(e){ banner('停止失败：' + e.message, 'bad'); }
 };
 

@@ -8,7 +8,7 @@ namespace LiteDriver.SampleHost;
 /// 示例设备种类：长度前缀帧（2 字节大端，前缀为帧体长度），
 /// 以 ASCII 文本帧模拟“读寄存器”类请求与应答。
 /// <para>
-/// 该协议<b>不含 requestId</b>，因此驱动强制单在途串行；示例设备按“一问一答”回复。
+/// 该协议<b>不含 requestId</b>，因此本库强制单在途串行；示例设备按“一问一答”回复。
 /// </para>
 /// </summary>
 public sealed class LineDeviceKind : IDeviceKind

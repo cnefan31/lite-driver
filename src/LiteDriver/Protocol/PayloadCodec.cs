@@ -209,7 +209,7 @@ public readonly struct PayloadCodecContext
 
     /// <summary>
     /// 公开构造入口，供库外代码（例如编排层、诊断工具）按 codecId 创建 codec 实例
-    /// 以完成一次性编码/解码，而不经由驱动内部连接。
+    /// 以完成一次性编码/解码，而不经由会话内部连接。
     /// </summary>
     /// <param name="codecId">codec 标识。</param>
     /// <param name="targetId">设备或监听标识，仅用于诊断。</param>

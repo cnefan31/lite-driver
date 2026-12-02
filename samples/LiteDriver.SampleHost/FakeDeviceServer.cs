@@ -7,7 +7,7 @@ namespace LiteDriver.SampleHost;
 
 /// <summary>
 /// 示例设备模拟器：在本机起一个 TCP 服务，按 <see cref="LineDeviceKind"/> 的帧格式应答，
-/// 用于在没有真实 PLC 的情况下演示与验证驱动的连接、重连与命令语义。
+/// 用于在没有真实 PLC 的情况下演示与验证会话的连接、重连与命令语义。
 /// <para>支持通过命令字控制故障：<c>#drop</c> 立即断开当前连接。</para>
 /// </summary>
 public sealed class FakeDeviceServer : IAsyncDisposable

@@ -12,7 +12,7 @@ using LiteDriver.TestBench.Protocols;
 namespace LiteDriver.TestBench;
 
 /// <summary>
-/// 测试台运行时：管理「客户端驱动」与「服务端驱动」两个实例，
+/// 测试台运行时：管理「客户端会话」与「服务端会话」两个实例，
 /// 二者都注册全部内置协议，可在页面上随时切换并重连，从而验证不同自定义协议。
 /// </summary>
 public sealed class BenchRuntime : IAsyncDisposable
@@ -42,7 +42,7 @@ public sealed class BenchRuntime : IAsyncDisposable
     /// <summary>最近事件快照，供页面显示实时流水。</summary>
     public IReadOnlyList<BenchEvent> RecentEvents => [.. _recentEventDtos];
 
-    /// <summary>启动两个驱动：服务端监听 127.0.0.1 的指定端口，客户端连它。</summary>
+    /// <summary>启动两个会话：服务端监听 127.0.0.1 的指定端口，客户端连它。</summary>
     public async Task<BenchStatus> StartAsync(string clientProtocolId, string serverProtocolId, int port, CancellationToken ct)
     {
         await _gate.WaitAsync(ct).ConfigureAwait(false);
@@ -87,7 +87,7 @@ public sealed class BenchRuntime : IAsyncDisposable
             {
                 var msg = string.Join("；", serverStart.Issues.Select(i => i.Code + ": " + i.Message));
                 await StopCoreAsync().ConfigureAwait(false);
-                throw new InvalidOperationException("服务端驱动启动失败：" + msg);
+                throw new InvalidOperationException("服务端会话启动失败：" + msg);
             }
 
             _serverPort = _server.GetBoundPort("bench-server");
@@ -119,7 +119,7 @@ public sealed class BenchRuntime : IAsyncDisposable
             {
                 var msg = string.Join("；", clientStart.Issues.Select(i => i.Code + ": " + i.Message));
                 await StopCoreAsync().ConfigureAwait(false);
-                throw new InvalidOperationException("客户端驱动启动失败：" + msg);
+                throw new InvalidOperationException("客户端会话启动失败：" + msg);
             }
 
             StartServerEchoPump(serverProtocolId);
@@ -134,7 +134,7 @@ public sealed class BenchRuntime : IAsyncDisposable
 
     /// <summary>
     /// 服务端应答泵：入站会话本身只投递帧，由业务决定如何回应。
-    /// 测试台在这里实现「按协议应答」，让客户端驱动的交换能拿到响应。
+    /// 测试台在这里实现「按协议应答」，让客户端会话的交换能拿到响应。
     /// </summary>
     private void StartServerEchoPump(string protocolId)
     {
@@ -257,7 +257,7 @@ public sealed class BenchRuntime : IAsyncDisposable
 
     private Session BuildSession(string protocolId)
     {
-        // 两个驱动都注册全部内置协议：切换协议只需改配置，无需重建驱动实例。
+        // 两个会话都注册全部内置协议：切换协议只需改配置，无需重建会话实例。
         var catalog = new SessionCatalog();
         foreach (var p in ProtocolCatalog.List)
         {
@@ -342,7 +342,7 @@ public sealed class BenchRuntime : IAsyncDisposable
     {
         if (_client is null || _server is null)
         {
-            return ConnectivityReport.Fail("两个驱动尚未启动，请先点「启动」");
+            return ConnectivityReport.Fail("两个会话尚未启动，请先点「启动」");
         }
 
         var steps = new List<CheckStep>();
@@ -397,7 +397,7 @@ public sealed class BenchRuntime : IAsyncDisposable
         var containsEcho = responseText.Contains("ECHO:", StringComparison.Ordinal);
         steps.Add(new CheckStep(containsEcho, "服务端应答内容符合协议约定", $"response='{responseText}'"));
 
-        // 5) 双向独立确认：用裸 socket 再打一次服务端，验证服务端不依赖客户端驱动也工作
+        // 5) 双向独立确认：用裸 socket 再打一次服务端，验证服务端不依赖客户端会话也工作
         var raw = await RawProbeAsync(_serverPort, payload, _serverProtocolId, ct).ConfigureAwait(false);
         steps.Add(new CheckStep(raw.Ok, "裸 socket 直连服务端可用", raw.Detail));
 
@@ -405,8 +405,8 @@ public sealed class BenchRuntime : IAsyncDisposable
     }
 
     /// <summary>
-    /// 用裸 socket 直接向服务端发一帧，绕开客户端驱动，单独验证服务端模式。
-    /// 这是「同时验证两种模式」的关键：即使客户端驱动异常，也能证明服务端本身可用。
+    /// 用裸 socket 直接向服务端发一帧，绕开客户端会话，单独验证服务端模式。
+    /// 这是「同时验证两种模式」的关键：即使客户端会话异常，也能证明服务端本身可用。
     /// </summary>
     private static async Task<(bool Ok, string Detail)> RawProbeAsync(
         int port,
@@ -544,7 +544,7 @@ public sealed class BenchRuntime : IAsyncDisposable
     }
 }
 
-/// <summary>把驱动事件收进测试台环形缓冲。</summary>
+/// <summary>把会话事件收进测试台环形缓冲。</summary>
 internal sealed class BenchObserver : ISessionObserver
 {
     private readonly BenchRuntime _runtime;
@@ -566,7 +566,7 @@ public sealed record BenchStatus(
     int InboundSessions,
     IReadOnlyList<BenchEvent> RecentEvents);
 
-/// <summary>事件的可序列化投影（驱动内部 struct 不直接对外）。</summary>
+/// <summary>事件的可序列化投影（会话内部 struct 不直接对外）。</summary>
 public sealed record BenchEvent(
     string Kind,
     string Direction,

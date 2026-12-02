@@ -124,7 +124,7 @@ public static class Program
     }
 }
 
-/// <summary>计数驱动事件，用于断言启动次数。</summary>
+/// <summary>计数会话事件，用于断言启动次数。</summary>
 internal sealed class CountingObserver : ISessionObserver
 {
     public int Started;

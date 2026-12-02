@@ -164,7 +164,7 @@ jobs:
           grep -q "ALL CHECKS PASSED" host-net10.0.log
 
   test-bench:
-    name: 可视化测试台双驱动连通验证
+    name: 可视化测试台两会话连通验证
     runs-on: ubuntu-latest
 
     steps:
@@ -247,7 +247,7 @@ jobs:
         run: cat orch.log || true
 
   channel-sample:
-    name: 双通道示例实跑
+    name: 多通道示例实跑
     runs-on: ubuntu-latest
 
     steps:
@@ -258,7 +258,7 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
-      - name: 构建并运行双通道示例
+      - name: 构建并运行多通道示例
         run: |
           set -e
           dotnet build samples/LiteDriver.ChannelSample/LiteDriver.ChannelSample.csproj -c Release -warnaserror
