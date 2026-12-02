@@ -975,4 +975,87 @@ public sealed class SessionModelTests
         // 失败的那个不应残留在集合里。
         Assert.False(set.TryGet("bad", out _));
     }
+
+    [Fact]
+    public async Task Should_KeepDeliveringClientFramesAfterReconnect()
+    {
+        // 客户端通道断线重连后，分发泵必须跟到「新连接」上继续投递；
+        // 否则重连一次就静默失去入站能力。
+        var deliveries = new List<string>();
+        var second = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start(8);
+        var peerPort = ((IPEndPoint)listener.LocalEndpoint).Port;
+
+        var peer = Task.Run(async () =>
+        {
+            // 第一次连接：立刻断开，逼客户端重连。
+            using (var first = await listener.AcceptTcpClientAsync())
+            {
+            }
+
+            // 第二次连接：正常推一帧。
+            using var client = await listener.AcceptTcpClientAsync();
+            var stream = client.GetStream();
+            await Task.Delay(500);
+            var payload = Encoding.ASCII.GetBytes("AFTER");
+            var frame = new byte[2 + payload.Length];
+            frame[0] = (byte)(payload.Length >> 8);
+            frame[1] = (byte)payload.Length;
+            payload.CopyTo(frame, 2);
+            await stream.WriteAsync(frame);
+            await stream.FlushAsync();
+            await Task.Delay(1500);
+        });
+
+        try
+        {
+            await using var session = NewSession(handler: (message, ct) =>
+            {
+                var text = Encoding.ASCII.GetString(message.Payload.Span[2..]);
+                lock (deliveries)
+                {
+                    deliveries.Add(text);
+                }
+
+                if (text == "AFTER")
+                {
+                    second.TrySetResult(true);
+                }
+
+                return ValueTask.CompletedTask;
+            });
+
+            await session.StartAsync(new SessionDescriptor
+            {
+                SessionId = "cli",
+                KindId = "line-lp",
+                Channels =
+                [
+                    new ChannelDescriptor
+                    {
+                        ChannelId = "dial",
+                        Direction = ChannelDirection.Client,
+                        Endpoints = [new EndpointDescriptor { Host = "127.0.0.1", Port = peerPort }],
+                        Retry = new RetryOptions { InitialMs = 100, MaxMs = 300, Jitter = 0 }
+                    }
+                ]
+            });
+
+            await session.WaitUntilReadyAsync("dial", TimeSpan.FromSeconds(15));
+
+            // 重连后收到的帧必须仍然投递。
+            await second.Task.WaitAsync(TimeSpan.FromSeconds(15));
+            lock (deliveries)
+            {
+                Assert.Contains("AFTER", deliveries);
+            }
+        }
+        finally
+        {
+            listener.Stop();
+            await peer.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+    }
 }

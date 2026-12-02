@@ -334,19 +334,16 @@ public sealed class OrchestrationEngine : IAsyncDisposable, INodeTypeCatalogView
             // 用图中回写后的端口覆盖描述里的临时端口。
             var node = graph.Nodes.FirstOrDefault(n =>
                 string.Equals(n.Id, descriptor.SessionId, StringComparison.Ordinal));
+            // 端口回写只发生在图上；这里把「图里的实际端口」作为签名覆盖传入，
+            // 不去修改描述对象——配置类型保持不可变，公共 API 不因引擎内部需要而放宽。
+            int? boundPort = null;
             if (node is not null && node.NodeType == "server" &&
-                int.TryParse(node.Get("port"), out var bound) && bound > 0)
+                int.TryParse(node.Get("port"), out var parsedPort) && parsedPort > 0)
             {
-                foreach (var channel in descriptor.Channels)
-                {
-                    if (channel.Direction == ChannelDirection.Server)
-                    {
-                        channel.Port = bound;
-                    }
-                }
+                boundPort = parsedPort;
             }
 
-            _sessionSignatures[descriptor.SessionId] = SignatureOf(descriptor);
+            _sessionSignatures[descriptor.SessionId] = SignatureOf(descriptor, boundPort);
         }
     }
 
@@ -354,7 +351,11 @@ public sealed class OrchestrationEngine : IAsyncDisposable, INodeTypeCatalogView
     /// 算出一个 Session 描述的稳定签名：协议、编解码器与全部通道参数都参与，
     /// 任一变化即视为需要重建。
     /// </summary>
-    private static string SignatureOf(SessionDescriptor d)
+    /// <param name="d">会话描述。</param>
+    /// <param name="boundPort">
+    /// 服务端通道的实际绑定端口。端口回写后用它重算签名，避免改写描述对象。
+    /// </param>
+    private static string SignatureOf(SessionDescriptor d, int? boundPort = null)
     {
         var sb = new System.Text.StringBuilder(128);
         sb.Append(d.SessionId).Append('|').Append(d.KindId).Append('|').Append(d.CodecId ?? "");
@@ -379,7 +380,8 @@ public sealed class OrchestrationEngine : IAsyncDisposable, INodeTypeCatalogView
             }
             else
             {
-                sb.Append('@').Append(c.Host).Append(':').Append(c.Port)
+                var port = boundPort ?? c.Port;
+                sb.Append('@').Append(c.Host).Append(':').Append(port)
                   .Append(':').Append(c.Backlog).Append(':').Append(c.AcceptMode)
                   .Append(':').Append(c.MaxConnections);
             }
