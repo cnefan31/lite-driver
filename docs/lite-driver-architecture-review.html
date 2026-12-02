@@ -312,6 +312,7 @@
             <p><b>审阅边界。</b>本稿是架构设计，不是实现报告。工作区 <code>/Users/cnefan31/development/lite-driver</code> 当前为空；尚未创建 C# 项目、尚未编译、尚未发布 NativeAOT、尚未连接真实工业设备。文中默认值、测试矩阵和阶段划分均为待审批提案。</p>
             <p>已核实：本机 <code>dotnet --version</code> 为 <code>10.0.201</code>；本 HTML 不加载任何外部样式、字体、脚本或图片；公开资料链接见第 13 节。</p>
             <p><b>后续变更（2026-12-02）：</b>正式支持的目标框架已从双目标 <code>net8.0;net10.0</code> 收敛为单一 <code>net10.0</code>，理由是消除多 TFM 下 Microsoft.Extensions.* 版本对齐与 IL2104 一类兼容问题。文中凡出现 <code>net8.0</code> 处均为 2026-11-10 的设计稿原文，仅作历史记录，不代表当前实现。</p>
+            <p><b>后续变更（2026-12-02，重大）：</b>对外模型已改为<b>以 Session 为中心</b>。原设计的中心门面 <code>LiteDriver</code>（持有全部设备与监听、承担全局配置事务）已移除；现在一台设备对应一个 <code>Session</code>，协议栈、编解码器与全部通道（每条通道一条 TCP 连接，方向可为客户端或服务端）都封装在 Session 内部，Session 自己维护连接，彼此完全独立、无全局仲裁。文中凡出现 <code>LiteDriver</code> 类、<code>LiteDriverBuilder</code>、<code>DriverConfig</code>、<code>DeviceDescriptor</code>、<code>ListenerDescriptor</code>、<code>IDriverObserver</code>、<code>ApplyAsync</code> 等，均为 2026-11-10 设计稿原文，已被 <code>Session</code> / <code>SessionCatalog</code> / <code>SessionDescriptor</code> / <code>ChannelDescriptor</code> / <code>ISessionObserver</code> 取代，仅作历史记录。</p>
           </div>
 
           <h3>一句话架构</h3>

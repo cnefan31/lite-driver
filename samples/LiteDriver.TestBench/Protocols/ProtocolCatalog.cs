@@ -106,11 +106,11 @@ public sealed class LengthPrefixKind : IDeviceKind
 
     public LengthPrefixKind(in ProtocolContext context) => _maxFrameSize = context.Limits.MaxFrameSize;
 
-    public ISessionProtocol CreateProtocol(in ProtocolContext context) => new LengthPrefixProtocol(_maxFrameSize);
+    public IProtocolStack CreateProtocol(in ProtocolContext context) => new LengthPrefixProtocol(_maxFrameSize);
 }
 
 /// <summary>长度前缀协议栈。</summary>
-public sealed class LengthPrefixProtocol : ISessionProtocol
+public sealed class LengthPrefixProtocol : IProtocolStack
 {
     private readonly LengthPrefixFrameEncoder _encoder = new(2, bigEndian: true, lengthIncludesHeader: false);
 
@@ -139,12 +139,12 @@ public sealed class LineTerminatorKind : IDeviceKind
 
     public LineTerminatorKind(in ProtocolContext context) => _maxFrameSize = context.Limits.MaxFrameSize;
 
-    public ISessionProtocol CreateProtocol(in ProtocolContext context) =>
+    public IProtocolStack CreateProtocol(in ProtocolContext context) =>
         new LineTerminatorProtocol(_maxFrameSize, context.Direction);
 }
 
 /// <summary>行协议栈。服务端方向不主动握手，客户端方向先发 HELLO。</summary>
-public sealed class LineTerminatorProtocol : ISessionProtocol
+public sealed class LineTerminatorProtocol : IProtocolStack
 {
     private readonly TerminatorFrameEncoder _encoder = new("\n"u8);
     private readonly TerminatorFrameDecoder _decoder;
@@ -155,7 +155,7 @@ public sealed class LineTerminatorProtocol : ISessionProtocol
     {
         _decoder = new TerminatorFrameDecoder("\n"u8, includeTerminator: false, maxFrameSize);
         // 只让主动拨号侧发握手，服务端被动等待，避免两侧同时发 HELLO。
-        _handshake = direction == ConnectionDirection.Outbound ? new LineHandshake() : null;
+        _handshake = direction == ConnectionDirection.Client ? new LineHandshake() : null;
     }
 
     public IFrameDecoder Decoder => _decoder;
@@ -223,11 +223,11 @@ public sealed class FixedLengthKind : IDeviceKind
 
     public FixedLengthKind(in ProtocolContext context) => _maxFrameSize = context.Limits.MaxFrameSize;
 
-    public ISessionProtocol CreateProtocol(in ProtocolContext context) => new FixedLengthProtocol(_maxFrameSize);
+    public IProtocolStack CreateProtocol(in ProtocolContext context) => new FixedLengthProtocol(_maxFrameSize);
 }
 
 /// <summary>固定长度协议栈，发送时自动补齐到 16 字节。</summary>
-public sealed class FixedLengthProtocol : ISessionProtocol
+public sealed class FixedLengthProtocol : IProtocolStack
 {
     public FixedLengthProtocol(int maxFrameSize)
     {
@@ -271,11 +271,11 @@ public sealed class ModbusLikeKind : IDeviceKind
 
     public ModbusLikeKind(in ProtocolContext context) => _maxFrameSize = context.Limits.MaxFrameSize;
 
-    public ISessionProtocol CreateProtocol(in ProtocolContext context) => new ModbusLikeProtocol(_maxFrameSize);
+    public IProtocolStack CreateProtocol(in ProtocolContext context) => new ModbusLikeProtocol(_maxFrameSize);
 }
 
 /// <summary>MBAP 风格协议栈。</summary>
-public sealed class ModbusLikeProtocol : ISessionProtocol
+public sealed class ModbusLikeProtocol : IProtocolStack
 {
     public ModbusLikeProtocol(int maxFrameSize) =>
         Decoder = new MbapFrameDecoder(maxFrameSize);

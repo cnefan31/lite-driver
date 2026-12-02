@@ -78,7 +78,7 @@ public sealed class DelimitedKind : IDeviceKind
         return ctx => new DelimitedKind(ctx.Limits.MaxFrameSize, start, end);
     }
 
-    public ISessionProtocol CreateProtocol(in ProtocolContext context)
+    public IProtocolStack CreateProtocol(in ProtocolContext context)
     {
         var start = _useFixed ? _fixedStart : MarkerStart;
         var end = _useFixed ? _fixedEnd : MarkerEnd;
@@ -178,7 +178,7 @@ public sealed class DelimitedKind : IDeviceKind
 }
 
 /// <summary>起始/结束标记协议栈。</summary>
-public sealed class DelimitedProtocol : ISessionProtocol
+public sealed class DelimitedProtocol : IProtocolStack
 {
     public DelimitedProtocol(int maxFrameSize, ReadOnlySpan<byte> start, ReadOnlySpan<byte> end)
     {

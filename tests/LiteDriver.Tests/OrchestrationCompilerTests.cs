@@ -1,3 +1,4 @@
+using LiteDriver.Configuration;
 using LiteDriver.Orchestration;
 using Xunit;
 
@@ -96,10 +97,12 @@ public sealed class OrchestrationCompilerTests
         var result = Compile(g);
 
         Assert.True(result.Ok, string.Join("；", result.Issues.Select(i => i.Message)));
-        Assert.Equal(2, result.Config!.Devices.Length);
-        // 各设备使用各自声明的协议
-        Assert.Equal("length-prefix", result.Config.Devices.Single(d => d.DeviceId == "c1").KindId);
-        Assert.Equal("stx-etx", result.Config.Devices.Single(d => d.DeviceId == "c2").KindId);
+        Assert.Equal(2, result.Sessions!.Count);
+        // 每个 client 节点编译成一个独立 Session，各用自己的协议
+        Assert.Equal("length-prefix", result.Sessions.Single(d => d.SessionId == "c1").KindId);
+        Assert.Equal("stx-etx", result.Sessions.Single(d => d.SessionId == "c2").KindId);
+        // client 节点编译为单通道 Session，方向为 Client
+        Assert.Equal(ChannelDirection.Client, result.Sessions.Single(d => d.SessionId == "c1").Channels[0].Direction);
     }
 
     [Fact]
@@ -436,7 +439,7 @@ public sealed class OrchestrationCompilerTests
         var result = Compile(g);
 
         Assert.False(result.Ok);
-        Assert.Contains(result.Issues, i => i.Code == "listener_port_conflict");
+        Assert.Contains(result.Issues, i => i.Code == "channel_port_conflict");
     }
 
     [Fact]
@@ -449,7 +452,8 @@ public sealed class OrchestrationCompilerTests
         var result = Compile(g);
 
         Assert.True(result.Ok, string.Join("；", result.Issues.Select(i => i.Message)));
-        Assert.Equal(2, result.Config!.Listeners.Length);
+        Assert.Equal(2, result.Sessions!.Count);
+        Assert.All(result.Sessions, d => Assert.Equal(ChannelDirection.Server, d.Channels[0].Direction));
     }
 
     [Fact]
@@ -508,8 +512,10 @@ public sealed class OrchestrationCompilerTests
         var result = Compile(legacy);
 
         Assert.True(result.Ok, string.Join("；", result.Issues.Select(i => i.Message)));
-        Assert.Single(result.Config!.Listeners);
-        Assert.Equal("length-prefix", result.Config.Listeners[0].KindId);
+        var sessions = result.Sessions!;
+        Assert.Single(sessions);
+        Assert.Equal("length-prefix", sessions[0].KindId);
+        Assert.Equal(ChannelDirection.Server, sessions[0].Channels[0].Direction);
     }
 
     // ---------------- 其它 ----------------

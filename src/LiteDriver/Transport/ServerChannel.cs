@@ -11,19 +11,20 @@ namespace LiteDriver.Transport;
 /// 入站监督器：绑定端口、接受连接、为每个 accepted socket 建立独立 SessionContext。
 /// 监听失败让配置事务失败；accept 瞬时异常按退避重启并继续监听。
 /// </summary>
-internal sealed class ListenerSupervisor : IAsyncDisposable
+internal sealed class ServerChannel : IAsyncDisposable
 {
     private static readonly TimeSpan AcceptRetryDelay = TimeSpan.FromMilliseconds(200);
 
-    private readonly FrozenListener _config;
+    private readonly FrozenSession _session;
+    private readonly FrozenChannel _channel;
     private readonly KindRegistry _kinds;
     private readonly Protocol.PayloadCodecRegistry _codecs;
-    private readonly DriverLimits _limits;
+    private readonly SessionLimits _limits;
     private readonly IChaosPolicy _chaos;
     private readonly TimeProvider _time;
-    private readonly Action<DriverEvent> _emit;
+    private readonly Action<SessionEvent> _emit;
     private readonly CancellationTokenSource _lifetime;
-    private readonly List<SessionRunner> _sessions = [];
+    private readonly List<ChannelConnection> _sessions = [];
     private readonly object _sessionLock = new();
     private Socket? _listener;
     private Task? _acceptLoop;
@@ -33,18 +34,20 @@ internal sealed class ListenerSupervisor : IAsyncDisposable
     private volatile bool _stopping;
     private int _activeSessions;
 
-    internal ListenerSupervisor(
-        FrozenListener config,
+    internal ServerChannel(
+        FrozenSession session,
+        FrozenChannel channel,
         long generation,
         KindRegistry kinds,
         Protocol.PayloadCodecRegistry codecs,
-        DriverLimits limits,
+        SessionLimits limits,
         IChaosPolicy chaos,
         TimeProvider time,
-        Action<DriverEvent> emit,
+        Action<SessionEvent> emit,
         CancellationToken lifetime)
     {
-        _config = config;
+        _session = session;
+        _channel = channel;
         _generation = generation;
         _kinds = kinds;
         _codecs = codecs;
@@ -55,7 +58,7 @@ internal sealed class ListenerSupervisor : IAsyncDisposable
         _lifetime = CancellationTokenSource.CreateLinkedTokenSource(lifetime);
     }
 
-    public string ListenerId => _config.ListenerId;
+    public string ChannelId => _channel.ChannelId;
 
     public long Generation => Interlocked.Read(ref _generation);
 
@@ -69,16 +72,16 @@ internal sealed class ListenerSupervisor : IAsyncDisposable
     /// <summary>绑定端口。失败抛出，由配置事务转为 Stage 失败并回滚。</summary>
     public void Bind()
     {
-        var address = IPAddress.TryParse(_config.Host, out var parsed)
+        var address = IPAddress.TryParse(_channel.Host, out var parsed)
             ? parsed
-            : _config.Host == "localhost" ? IPAddress.Loopback : IPAddress.Any;
+            : _channel.Host == "localhost" ? IPAddress.Loopback : IPAddress.Any;
 
         var socket = new Socket(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
         try
         {
             socket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
-            socket.Bind(new IPEndPoint(address, _config.Port));
-            socket.Listen(_config.Backlog);
+            socket.Bind(new IPEndPoint(address, _channel.Port));
+            socket.Listen(_channel.Backlog);
             BoundPort = ((IPEndPoint)socket.LocalEndPoint!).Port;
             _listener = socket;
         }
@@ -93,15 +96,15 @@ internal sealed class ListenerSupervisor : IAsyncDisposable
     {
         if (_listener is null)
         {
-            throw new InvalidOperationException($"监听端点 '{_config.ListenerId}' 尚未 Bind");
+            throw new InvalidOperationException($"监听端点 '{_channel.ChannelId}' 尚未 Bind");
         }
 
         _acceptLoop = Task.Run(AcceptLoopAsync);
-        _emit(new DriverEvent
+        _emit(new SessionEvent
         {
-            Kind = DriverEventKind.ListenerAdded,
-            Direction = ConnectionDirection.Inbound,
-            ListenerId = _config.ListenerId,
+            Kind = SessionEventKind.StateChanged,
+            Direction = ConnectionDirection.Server,
+            ChannelId = _channel.ChannelId,
             Generation = Generation,
             Detail = "listening",
             Value = BoundPort,
@@ -129,11 +132,11 @@ internal sealed class ListenerSupervisor : IAsyncDisposable
             catch (SocketException ex)
             {
                 // accept 瞬时异常（例如 fd 短暂耗尽）不应终止监听循环。
-                _emit(new DriverEvent
+                _emit(new SessionEvent
                 {
-                    Kind = DriverEventKind.ProtocolFault,
-                    Direction = ConnectionDirection.Inbound,
-                    ListenerId = _config.ListenerId,
+                    Kind = SessionEventKind.ProtocolFault,
+                    Direction = ConnectionDirection.Server,
+                    ChannelId = _channel.ChannelId,
                     Detail = "accept:" + ex.SocketErrorCode,
                     TimestampTicks = _time.GetUtcNow().UtcTicks
                 });
@@ -156,7 +159,7 @@ internal sealed class ListenerSupervisor : IAsyncDisposable
 
     /// <summary>当前模式下允许的并发会话上限。</summary>
     private int EffectiveMaxSessions =>
-        _config.SessionMode == ListenerSessionMode.Replace ? 1 : _config.MaxSessions;
+        _channel.AcceptMode == ListenerSessionMode.Replace ? 1 : _channel.MaxConnections;
 
     /// <summary>
     /// 单活动连接模式下的替换：把现有会话全部请求停止，并等待其让位。
@@ -164,7 +167,7 @@ internal sealed class ListenerSupervisor : IAsyncDisposable
     /// </summary>
     private async Task ReplaceExistingSessionsAsync()
     {
-        SessionRunner[] existing;
+        ChannelConnection[] existing;
         lock (_sessionLock)
         {
             if (_sessions.Count == 0)
@@ -177,12 +180,12 @@ internal sealed class ListenerSupervisor : IAsyncDisposable
 
         foreach (var runner in existing)
         {
-            runner.RequestStop(SessionEndReason.Replaced);
-            _emit(new DriverEvent
+            runner.RequestStop(ChannelEndReason.Replaced);
+            _emit(new SessionEvent
             {
-                Kind = DriverEventKind.SessionReplaced,
-                Direction = ConnectionDirection.Inbound,
-                ListenerId = _config.ListenerId,
+                Kind = SessionEventKind.ConnectionReplaced,
+                Direction = ConnectionDirection.Server,
+                ChannelId = _channel.ChannelId,
                 Detail = "replaced-by-new-connection",
                 TimestampTicks = _time.GetUtcNow().UtcTicks
             });
@@ -212,7 +215,7 @@ internal sealed class ListenerSupervisor : IAsyncDisposable
     {
         // 单活动连接模式：新连接到来即替换旧连接。
         // 必须在计数与会话入表之前完成替换，保证任一时刻最多只有一个活动会话。
-        if (_config.SessionMode == ListenerSessionMode.Replace)
+        if (_channel.AcceptMode == ListenerSessionMode.Replace)
         {
             await ReplaceExistingSessionsAsync().ConfigureAwait(false);
         }
@@ -226,7 +229,7 @@ internal sealed class ListenerSupervisor : IAsyncDisposable
             return;
         }
 
-        if (_chaos.ShouldDropAfterAccept(_config.ListenerId))
+        if (_chaos.ShouldDropAfterAccept(_channel.ChannelId))
         {
             Interlocked.Decrement(ref _activeSessions);
             RejectSession(accepted, "chaos-accept-drop");
@@ -237,11 +240,11 @@ internal sealed class ListenerSupervisor : IAsyncDisposable
         var epoch = Interlocked.Increment(ref _epoch);
         var connectionId = new ConnectionId(Interlocked.Increment(ref _connectionCounter));
 
-        ISessionProtocol protocol;
+        IProtocolStack protocol;
         try
         {
-            var context = new ProtocolContext(_config.ListenerId, ConnectionDirection.Inbound, _limits, _config.KindSettings);
-            protocol = _kinds.CreateProtocol(_config.KindId, context);
+            var context = new ProtocolContext(_channel.ChannelId, ConnectionDirection.Server, _limits, _session.KindSettings);
+            protocol = _kinds.CreateProtocol(_session.KindId, context);
         }
         catch (Exception ex)
         {
@@ -251,15 +254,15 @@ internal sealed class ListenerSupervisor : IAsyncDisposable
         }
 
         Protocol.IPayloadCodec? codec = null;
-        if (!string.IsNullOrEmpty(_config.CodecId))
+        if (!string.IsNullOrEmpty(_session.CodecId))
         {
             var codecContext = new Protocol.PayloadCodecContext(
-                _config.CodecId!,
-                _config.ListenerId,
-                ConnectionDirection.Inbound,
+                _session.CodecId!,
+                _channel.ChannelId,
+                ConnectionDirection.Server,
                 _limits,
-                _config.CodecSettings);
-            codec = _codecs.Create(_config.CodecId!, codecContext);
+                _session.CodecSettings);
+            codec = _codecs.Create(_session.CodecId!, codecContext);
         }
 
         var ctx = new ConnectionContext(
@@ -270,21 +273,21 @@ internal sealed class ListenerSupervisor : IAsyncDisposable
             _limits,
             _time,
             null,
-            _config.ListenerId,
-            ConnectionDirection.Inbound,
-            _config.KindId,
+            _channel.ChannelId,
+            ConnectionDirection.Server,
+            _session.KindId,
             codec);
 
-        var runner = new SessionRunner(
+        var runner = new ChannelConnection(
             ctx,
             _emit,
-            new FrozenHandshakeView(true, _config.Handshake.Timeout),
+            new FrozenHandshakeView(true, _session.Handshake.Timeout),
             new FrozenHeartbeatView(
-                _config.Heartbeat.Enabled,
-                _config.Heartbeat.Interval,
-                _config.Heartbeat.Misses,
-                _config.Heartbeat.Silent,
-                _config.Heartbeat.ResponseTimeout),
+                _session.Heartbeat.Enabled,
+                _session.Heartbeat.Interval,
+                _session.Heartbeat.Misses,
+                _session.Heartbeat.Silent,
+                _session.Heartbeat.ResponseTimeout),
             _lifetime.Token);
 
         lock (_sessionLock)
@@ -292,11 +295,11 @@ internal sealed class ListenerSupervisor : IAsyncDisposable
             _sessions.Add(runner);
         }
 
-        _emit(new DriverEvent
+        _emit(new SessionEvent
         {
-            Kind = DriverEventKind.SessionAccepted,
-            Direction = ConnectionDirection.Inbound,
-            ListenerId = _config.ListenerId,
+            Kind = SessionEventKind.ConnectionAccepted,
+            Direction = ConnectionDirection.Server,
+            ChannelId = _channel.ChannelId,
             ConnectionId = connectionId,
             Epoch = epoch,
             Generation = Generation,
@@ -309,11 +312,11 @@ internal sealed class ListenerSupervisor : IAsyncDisposable
         }
         catch (Exception ex)
         {
-            _emit(new DriverEvent
+            _emit(new SessionEvent
             {
-                Kind = DriverEventKind.ProtocolFault,
-                Direction = ConnectionDirection.Inbound,
-                ListenerId = _config.ListenerId,
+                Kind = SessionEventKind.ProtocolFault,
+                Direction = ConnectionDirection.Server,
+                ChannelId = _channel.ChannelId,
                 ConnectionId = connectionId,
                 Epoch = epoch,
                 Detail = "session:" + ex.GetType().Name,
@@ -322,7 +325,7 @@ internal sealed class ListenerSupervisor : IAsyncDisposable
         }
         finally
         {
-            runner.RequestStop(SessionEndReason.ListenerStopped);
+            runner.RequestStop(ChannelEndReason.ListenerStopped);
             runner.DrainPending("session-ended");
             ctx.CloseSocket();
             runner.ReleaseResources();
@@ -332,11 +335,11 @@ internal sealed class ListenerSupervisor : IAsyncDisposable
             }
 
             Interlocked.Decrement(ref _activeSessions);
-            _emit(new DriverEvent
+            _emit(new SessionEvent
             {
-                Kind = DriverEventKind.SessionClosed,
-                Direction = ConnectionDirection.Inbound,
-                ListenerId = _config.ListenerId,
+                Kind = SessionEventKind.ConnectionClosed,
+                Direction = ConnectionDirection.Server,
+                ChannelId = _channel.ChannelId,
                 ConnectionId = connectionId,
                 Epoch = epoch,
                 TimestampTicks = _time.GetUtcNow().UtcTicks
@@ -346,11 +349,11 @@ internal sealed class ListenerSupervisor : IAsyncDisposable
 
     private void RejectSession(Socket socket, string reason)
     {
-        _emit(new DriverEvent
+        _emit(new SessionEvent
         {
-            Kind = DriverEventKind.SessionRejected,
-            Direction = ConnectionDirection.Inbound,
-            ListenerId = _config.ListenerId,
+            Kind = SessionEventKind.ConnectionRejected,
+            Direction = ConnectionDirection.Server,
+            ChannelId = _channel.ChannelId,
             Detail = reason,
             TimestampTicks = _time.GetUtcNow().UtcTicks
         });
@@ -368,7 +371,7 @@ internal sealed class ListenerSupervisor : IAsyncDisposable
     /// <summary>取当前所有入站会话句柄，供应用读取设备上报。</summary>
     public InboundSessionHandle[] SnapshotHandles()
     {
-        SessionRunner[] runners;
+        ChannelConnection[] runners;
         lock (_sessionLock)
         {
             runners = [.. _sessions];
@@ -384,7 +387,7 @@ internal sealed class ListenerSupervisor : IAsyncDisposable
     }
 
     /// <summary>取当前所有入站会话的快照，供测试与诊断读取。</summary>
-    public SessionRunner[] SnapshotSessions()
+    public ChannelConnection[] SnapshotSessions()
     {
         lock (_sessionLock)
         {
@@ -421,18 +424,18 @@ internal sealed class ListenerSupervisor : IAsyncDisposable
             }
             catch (Exception ex) when (ex is TimeoutException or AggregateException)
             {
-                _emit(new DriverEvent
+                _emit(new SessionEvent
                 {
-                    Kind = DriverEventKind.CleanupTimeout,
-                    Direction = ConnectionDirection.Inbound,
-                    ListenerId = _config.ListenerId,
+                    Kind = SessionEventKind.CleanupTimeout,
+                    Direction = ConnectionDirection.Server,
+                    ChannelId = _channel.ChannelId,
                     Detail = "accept-loop",
                     TimestampTicks = _time.GetUtcNow().UtcTicks
                 });
             }
         }
 
-        SessionRunner[] pending;
+        ChannelConnection[] pending;
         lock (_sessionLock)
         {
             pending = [.. _sessions];
@@ -440,7 +443,7 @@ internal sealed class ListenerSupervisor : IAsyncDisposable
 
         foreach (var session in pending)
         {
-            session.RequestStop(SessionEndReason.ListenerStopped);
+            session.RequestStop(ChannelEndReason.ListenerStopped);
             session.Context.CloseSocket();
         }
     }

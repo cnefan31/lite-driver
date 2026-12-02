@@ -17,11 +17,11 @@ public sealed class LineDeviceKind : IDeviceKind
 
     public LineDeviceKind(ProtocolContext context) => _maxFrameSize = context.Limits.MaxFrameSize;
 
-    public ISessionProtocol CreateProtocol(in ProtocolContext context) => new LineProtocol(_maxFrameSize);
+    public IProtocolStack CreateProtocol(in ProtocolContext context) => new LineProtocol(_maxFrameSize);
 }
 
 /// <summary>一条连接的协议栈：全部成员按连接新建，不跨连接复用。</summary>
-public sealed class LineProtocol : ISessionProtocol
+public sealed class LineProtocol : IProtocolStack
 {
     private readonly LengthPrefixFrameEncoder _encoder = new(2, bigEndian: true, lengthIncludesHeader: false);
     private readonly LineResponsePolicy _response = new();
@@ -65,11 +65,11 @@ public sealed class LineHeartbeatKind : IDeviceKind
 
     public LineHeartbeatKind(ProtocolContext context) => _maxFrameSize = context.Limits.MaxFrameSize;
 
-    public ISessionProtocol CreateProtocol(in ProtocolContext context) => new LineHeartbeatProtocol(_maxFrameSize);
+    public IProtocolStack CreateProtocol(in ProtocolContext context) => new LineHeartbeatProtocol(_maxFrameSize);
 }
 
 /// <summary>带握手与心跳的协议栈。</summary>
-public sealed class LineHeartbeatProtocol : ISessionProtocol
+public sealed class LineHeartbeatProtocol : IProtocolStack
 {
     private readonly TerminatorFrameEncoder _encoder = new("\n"u8);
     private readonly TerminatorFrameDecoder _decoder;

@@ -61,35 +61,41 @@ public sealed class PayloadCodecTests
         public void Encode(PayloadMessage message, IBufferWriter<byte> writer) => _ = (message, writer);
     }
 
-    private static LiteDriverBuilder NewBuilder() =>
-        new LiteDriverBuilder()
+    private static SessionCatalog NewBuilder() =>
+        new SessionCatalog()
             .RegisterKind("raw", static ctx => new RawKind(ctx))
             .RegisterCodec("text", static ctx => new TextCodec(ctx))
             .RegisterCodec("crash", static ctx => new CrashingCodec(ctx));
 
-    private static DeviceDescriptor DeviceFor(int port, string? codecId, string? codecSettings = null) => new()
+    /// <summary>单客户端通会话描述。</summary>
+    private static SessionDescriptor SessionFor(int port, string? codecId, string? codecSettings = null) => new()
     {
-        DeviceId = "dev",
+        SessionId = "dev",
         KindId = "raw",
-        Endpoints = [new EndpointDescriptor { Host = "127.0.0.1", Port = port }],
-        Retry = new RetryOptions { InitialMs = 100, MaxMs = 1000, Jitter = 0, ConnectTimeoutMs = 2000 },
         CodecId = codecId,
         CodecSettings = codecSettings is null
             ? null
-            : System.Text.Json.JsonSerializer.Deserialize(codecSettings, LiteDriverJsonContext.Default.JsonElement)
+            : System.Text.Json.JsonSerializer.Deserialize(codecSettings, SessionJsonContext.Default.JsonElement),
+        Channels =
+        [
+            new ChannelDescriptor
+            {
+                ChannelId = "conn",
+                Direction = ChannelDirection.Client,
+                Endpoints = [new EndpointDescriptor { Host = "127.0.0.1", Port = port }],
+                Retry = new RetryOptions { InitialMs = 100, MaxMs = 1000, Jitter = 0, ConnectTimeoutMs = 2000 }
+            }
+        ]
     };
 
     [Fact]
     public void ShouldRejectUnknownCodecId()
     {
-        var result = FrozenConfig.Create(
-            new DriverConfig { Devices = [DeviceFor(502, "not-registered")] },
-            1,
+        var result = FrozenSession.Create(
+            SessionFor(502, "not-registered"),
             ["raw"],
-            new DriverLimits(),
             static (_, _) => null,
-            ["text"],
-            null);
+            ["text"]);
 
         Assert.False(result.IsValid);
         Assert.Contains(result.Issues, i => i.Code == "codec_unknown");
@@ -98,14 +104,11 @@ public sealed class PayloadCodecTests
     [Fact]
     public void ShouldAcceptKnownCodecId()
     {
-        var result = FrozenConfig.Create(
-            new DriverConfig { Devices = [DeviceFor(502, "text")] },
-            1,
+        var result = FrozenSession.Create(
+            SessionFor(502, "text"),
             ["raw"],
-            new DriverLimits(),
             static (_, _) => null,
-            ["text"],
-            null);
+            ["text"]);
 
         Assert.True(result.IsValid, string.Join("；", result.Issues.Select(i => i.Message)));
     }
@@ -113,14 +116,9 @@ public sealed class PayloadCodecTests
     [Fact]
     public void ShouldPropagateCodecSettingsValidation()
     {
-        var result = FrozenConfig.Create(
-            new DriverConfig
-            {
-                Devices = [DeviceFor(502, "text", """{"stripPrefix":"bad"}""")]
-            },
-            1,
+        var result = FrozenSession.Create(
+            SessionFor(502, "text", """{"stripPrefix":"bad"}"""),
             ["raw"],
-            new DriverLimits(),
             static (_, _) => null,
             ["text"],
             static (codecId, _) => codecId == "text" ? "自定义校验失败" : null);
@@ -132,23 +130,25 @@ public sealed class PayloadCodecTests
     [Fact]
     public void ShouldRejectUnknownCodecOnListener()
     {
-        var result = FrozenConfig.Create(
-            new DriverConfig
+        // 编解码器键对整会话生效，服务端通道同样受校验。
+        var result = FrozenSession.Create(
+            new SessionDescriptor
             {
-                Listeners =
+                SessionId = "l",
+                KindId = "raw",
+                CodecId = "nope",
+                Channels =
                 [
-                    new ListenerDescriptor
+                    new ChannelDescriptor
                     {
-                        ListenerId = "l", KindId = "raw", Host = "127.0.0.1", Port = 0, CodecId = "nope"
+                        ChannelId = "listen", Direction = ChannelDirection.Server,
+                        Host = "127.0.0.1", Port = 0
                     }
                 ]
             },
-            1,
             ["raw"],
-            new DriverLimits(),
             static (_, _) => null,
-            ["text"],
-            null);
+            ["text"]);
 
         Assert.False(result.IsValid);
         Assert.Contains(result.Issues, i => i.Code == "codec_unknown");
@@ -178,12 +178,12 @@ public sealed class PayloadCodecTests
         await using var fake = new EchoServer();
         fake.Start();
 
-        await using var driver = NewBuilder().Build();
-        var start = await driver.StartAsync(new DriverConfig { Devices = [DeviceFor(fake.Port, "text")] });
-        Assert.True(start.Succeeded, string.Join("；", start.Issues.Select(i => i.Message)));
+        await using var session = NewBuilder().Build();
+        var start = await session.StartAsync(SessionFor(fake.Port, "text"));
+        Assert.True(start.Succeeded, start.Describe());
 
-        await driver.WaitUntilReadyAsync("dev", TimeSpan.FromSeconds(10));
-        using var result = await driver.GetDevice("dev").ExchangeAsync("ping"u8.ToArray(), TimeSpan.FromSeconds(5));
+        await session.WaitUntilReadyAsync("conn", TimeSpan.FromSeconds(10));
+        using var result = await session.ExchangeAsync("ping"u8.ToArray(), TimeSpan.FromSeconds(5));
 
         Assert.Equal(CommandDisposition.Executed, result.Disposition);
         Assert.True(result.Message.HasValue, "应解码出业务消息");
@@ -193,49 +193,52 @@ public sealed class PayloadCodecTests
     [Fact]
     public async Task ShouldExposeCodecMessageOnInboundSession()
     {
-        await using var driver = NewBuilder().Build();
+        await using var session = NewBuilder().Build();
 
-        await driver.StartAsync(new DriverConfig
+        await session.StartAsync(new SessionDescriptor
         {
-            Listeners =
+            SessionId = "gw",
+            KindId = "raw",
+            CodecId = "text",
+            Channels =
             [
-                new ListenerDescriptor
+                new ChannelDescriptor
                 {
-                    ListenerId = "gw", KindId = "raw", Host = "127.0.0.1", Port = 0, MaxSessions = 2,
-                    CodecId = "text"
+                    ChannelId = "listen", Direction = ChannelDirection.Server,
+                    Host = "127.0.0.1", Port = 0, MaxConnections = 2
                 }
             ]
         });
 
-        var port = driver.GetListenerPorts()["gw"];
+        var port = session.GetBoundPort("listen");
         using var client = new System.Net.Sockets.TcpClient();
         await client.ConnectAsync(System.Net.IPAddress.Loopback, port);
 
         // 必须先等 accept 完成、会话注册后再写数据。
         // 若连上就立刻写，数据可能在会话 Context 建立前到达，
         // 在慢速 CI 上会表现为帧丢失（本地快机器不会复现）。
-        InboundSessionHandle session = default;
+        InboundSessionHandle handle = default;
         var deadline = DateTime.UtcNow.AddSeconds(10);
-        while (DateTime.UtcNow < deadline && !session.IsValid)
+        while (DateTime.UtcNow < deadline && !handle.IsValid)
         {
-            var sessions = driver.GetInboundSessions("gw");
+            var sessions = session.GetInboundSessions("listen");
             if (sessions.Count > 0)
             {
-                session = sessions[0];
+                handle = sessions[0];
                 break;
             }
 
             await Task.Delay(50);
         }
 
-        Assert.True(session.IsValid);
+        Assert.True(handle.IsValid);
 
         var stream = client.GetStream();
         await stream.WriteAsync("inbound-text"u8.ToArray());
         await stream.FlushAsync();
 
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-        using var frame = await session.ReceiveAsync(cts.Token);
+        using var frame = await handle.ReceiveAsync(cts.Token);
 
         Assert.NotNull(frame);
         Assert.True(frame!.Message.HasValue, "入站帧应带解码后的消息");
@@ -250,11 +253,11 @@ public sealed class PayloadCodecTests
         await using var fake = new EchoServer();
         fake.Start();
 
-        await using var driver = NewBuilder().Build();
-        await driver.StartAsync(new DriverConfig { Devices = [DeviceFor(fake.Port, null)] });
-        await driver.WaitUntilReadyAsync("dev", TimeSpan.FromSeconds(10));
+        await using var session = NewBuilder().Build();
+        await session.StartAsync(SessionFor(fake.Port, null));
+        await session.WaitUntilReadyAsync("conn", TimeSpan.FromSeconds(10));
 
-        using var result = await driver.GetDevice("dev").ExchangeAsync("ping"u8.ToArray(), TimeSpan.FromSeconds(5));
+        using var result = await session.ExchangeAsync("ping"u8.ToArray(), TimeSpan.FromSeconds(5));
 
         Assert.Equal(CommandDisposition.Executed, result.Disposition);
         Assert.False(result.Message.HasValue, "未配置 codec 时不应有消息");
@@ -268,10 +271,10 @@ public sealed class PayloadCodecTests
 
         public RawKind(in ProtocolContext ctx) => _max = ctx.Limits.MaxFrameSize;
 
-        public ISessionProtocol CreateProtocol(in ProtocolContext ctx) => new RawProtocol(_max);
+        public IProtocolStack CreateProtocol(in ProtocolContext ctx) => new RawProtocol(_max);
     }
 
-    private sealed class RawProtocol : ISessionProtocol
+    private sealed class RawProtocol : IProtocolStack
     {
         public RawProtocol(int max) => Decoder = new PassthroughFrameDecoder(max);
 

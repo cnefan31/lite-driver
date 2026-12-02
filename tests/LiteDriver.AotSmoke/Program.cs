@@ -23,8 +23,8 @@ public static class Program
 
         await CheckJsonSourceGenerationAsync();
         await CheckLoopbackAsync();
-        await CheckDynamicMutationsAsync();
-        await CheckPortConflictRollbackAsync();
+        await CheckServerChannelAsync();
+        await CheckPortConflictAsync();
         await CheckNotReadyCommandAsync();
         await CheckPayloadCodecAsync();
         await CheckChannelPairAsync();
@@ -41,12 +41,20 @@ public static class Program
     private static Task CheckJsonSourceGenerationAsync()
     {
         const string json = """
-        { "devices": [ { "deviceId": "d", "kindId": "smoke", "endpoints": [ { "host": "127.0.0.1", "port": 502 } ] } ] }
+        {
+          "sessionId": "d",
+          "kindId": "smoke",
+          "channels": [
+            { "channelId": "c", "direction": "Client",
+              "endpoints": [ { "host": "127.0.0.1", "port": 502 } ] }
+          ]
+        }
         """;
 
-        var config = System.Text.Json.JsonSerializer.Deserialize(json, LiteDriverJsonContext.Default.DriverConfig);
-        Expect(config is not null && config.Devices.Length == 1 && config.Devices[0].DeviceId == "d",
-            "源生成 JSON 反序列化配置");
+        var descriptor = System.Text.Json.JsonSerializer.Deserialize(json, SessionJsonContext.Default.SessionDescriptor);
+        Expect(descriptor is not null && descriptor.SessionId == "d" && descriptor.Channels.Length == 1,
+            "源生成 JSON 反序列化会话配置");
+        Expect(descriptor?.Channels[0].Direction == ChannelDirection.Client, "通道方向按枚举解析");
 
         // 反射式序列化在关闭反射默认值后应失败——这是刻意的负例断言。
         // 此处必须调用反射重载才能验证它确实被禁用，故局部抑制裁剪/AOT 告警。
@@ -66,118 +74,137 @@ public static class Program
         return Task.CompletedTask;
     }
 
-    /// <summary>真实 socket 建连、交换、删除后端口释放。</summary>
+    /// <summary>真实 socket：Session 的客户端通道建连、交换，停止后不再重连。</summary>
     private static async Task CheckLoopbackAsync()
     {
         await using var fake = new SmokeDevice();
         fake.Start();
 
-        await using var driver = NewDriver();
-        var start = await driver.StartAsync(new DriverConfig
+        await using var session = NewSession();
+        var start = await session.StartAsync(new SessionDescriptor
         {
-            Devices =
+            SessionId = "smoke",
+            KindId = "smoke",
+            Channels =
             [
-                new DeviceDescriptor
+                new ChannelDescriptor
                 {
-                    DeviceId = "smoke",
-                    KindId = "smoke",
+                    ChannelId = "conn",
+                    Direction = ChannelDirection.Client,
                     Endpoints = [new EndpointDescriptor { Host = "127.0.0.1", Port = fake.Port }],
                     Retry = new RetryOptions { InitialMs = 50, MaxMs = 500, Jitter = 0 }
                 }
             ]
         });
 
-        Expect(start.Succeeded, "启动并应用初始配置");
+        Expect(start.Succeeded, "启动并应用会话配置");
 
-        await driver.WaitUntilReadyAsync("smoke", TimeSpan.FromSeconds(10));
-        Expect(driver.GetDevice("smoke").State == LinkState.Ready, "设备进入 Ready");
+        await session.WaitUntilReadyAsync("conn", TimeSpan.FromSeconds(10));
+        Expect(session.GetChannelState("conn") == LinkState.Ready, "通道进入 Ready");
 
-        using var result = await driver.GetDevice("smoke").ExchangeAsync("PING"u8.ToArray(), TimeSpan.FromSeconds(5));
+        using var result = await session.ExchangeAsync("PING"u8.ToArray(), TimeSpan.FromSeconds(5));
         Expect(result.Disposition == CommandDisposition.Executed, "交换返回 Executed");
         Expect(result.Response.Length > 2 && Encoding.ASCII.GetString(result.Response.Span[2..]) == "PONG",
             "响应载荷为 PONG");
 
-        var removed = await driver.RemoveDeviceAsync("smoke");
-        Expect(removed.Status == MutationStatus.Applied, "删除设备成功");
+        var connectionsBefore = fake.TotalConnections;
+        await session.StopAsync();
+        Expect(session.State == RunState.Stopped, "停止后状态为 Stopped");
+
+        await Task.Delay(500);
+        Expect(fake.TotalConnections == connectionsBefore, "停止后不再重连");
     }
 
-    /// <summary>运行期新增、更新、删除监听端点，并验证端口真实开闭。</summary>
-    private static async Task CheckDynamicMutationsAsync()
+    /// <summary>服务端通道：绑定真实端口、可连接，停止后端口关闭。</summary>
+    private static async Task CheckServerChannelAsync()
     {
-        await using var driver = NewDriver();
-        await driver.StartAsync(new DriverConfig());
-
-        var added = await driver.AddListenerAsync(new ListenerDescriptor
+        var session = NewSession();
+        var start = await session.StartAsync(new SessionDescriptor
         {
-            ListenerId = "gw", KindId = "smoke", Host = "127.0.0.1", Port = 0, MaxSessions = 4
+            SessionId = "gw",
+            KindId = "smoke",
+            Channels =
+            [
+                new ChannelDescriptor
+                {
+                    ChannelId = "listen",
+                    Direction = ChannelDirection.Server,
+                    Host = "127.0.0.1",
+                    Port = 0,
+                    MaxConnections = 4
+                }
+            ]
         });
-        Expect(added.Status == MutationStatus.Applied, "运行期新增监听端点");
 
-        var port = driver.GetListenerPorts()["gw"];
+        Expect(start.Succeeded, "服务端通道启动成功");
+
+        var port = session.GetBoundPort("listen");
         Expect(port > 0, "系统分配真实端口");
+        Expect(await CanConnectAsync(port), "启动后端口可连接");
 
-        var reachable = await CanConnectAsync(port);
-        Expect(reachable, "新增后端口可连接");
-
-        var removed = await driver.RemoveListenerAsync("gw");
-        Expect(removed.Status == MutationStatus.Applied, "运行期删除监听端点");
-
-        var closed = !await CanConnectAsync(port);
-        Expect(closed, "删除后端口不可连接");
+        await session.DisposeAsync();
+        Expect(!await CanConnectAsync(port), "停止后端口不可连接");
     }
 
-    /// <summary>端口冲突必须回滚，不留半可用状态。</summary>
-    private static async Task CheckPortConflictRollbackAsync()
+    /// <summary>端口被占用时启动失败，且不留下半启动资源。</summary>
+    private static async Task CheckPortConflictAsync()
     {
         await using var fake = new SmokeDevice();
         fake.Start();
 
-        await using var driver = NewDriver();
-        var result = await driver.StartAsync(new DriverConfig
+        await using var session = NewSession();
+        var result = await session.StartAsync(new SessionDescriptor
         {
-            Listeners =
+            SessionId = "busy",
+            KindId = "smoke",
+            Channels =
             [
-                new ListenerDescriptor
+                new ChannelDescriptor
                 {
-                    ListenerId = "busy", KindId = "smoke", Host = "127.0.0.1", Port = fake.Port
+                    ChannelId = "listen",
+                    Direction = ChannelDirection.Server,
+                    Host = "127.0.0.1",
+                    Port = fake.Port
                 }
             ]
         });
 
         Expect(!result.Succeeded, "占用端口时启动失败");
-        Expect(result.Issues.Any(i => i.Code == "stage_failed"), "失败原因为 stage_failed");
-        Expect(driver.State == RunState.Created, "失败后回到 Created");
+        Expect(result.Issues.Any(i => i.Code == "channel_bind_failed"), "失败原因为 channel_bind_failed");
+        Expect(session.State == RunState.Created, "失败后回到 Created");
     }
 
     /// <summary>未 Ready 时命令返回 NotSent，绝不伪装成功。</summary>
     private static async Task CheckNotReadyCommandAsync()
     {
-        await using var driver = NewDriver();
+        await using var session = NewSession();
         var deadPort = GetFreePort();
 
-        await driver.StartAsync(new DriverConfig
+        await session.StartAsync(new SessionDescriptor
         {
-            Devices =
+            SessionId = "down",
+            KindId = "smoke",
+            Channels =
             [
-                new DeviceDescriptor
+                new ChannelDescriptor
                 {
-                    DeviceId = "down",
-                    KindId = "smoke",
+                    ChannelId = "conn",
+                    Direction = ChannelDirection.Client,
                     Endpoints = [new EndpointDescriptor { Host = "127.0.0.1", Port = deadPort }],
                     Retry = new RetryOptions { InitialMs = 100, MaxMs = 200, Jitter = 0 }
                 }
             ]
         });
 
-        using var result = await driver.GetDevice("down").ExchangeAsync("PING"u8.ToArray());
+        using var result = await session.ExchangeAsync("PING"u8.ToArray());
         Expect(result.Disposition == CommandDisposition.NotSent, "未 Ready 时命令为 NotSent");
         Expect(result.ErrorCode == "not-ready", "错误码为 not-ready");
     }
 
-    private static LiteDriver NewDriver() =>
-        new LiteDriverBuilder()
+    private static Session NewSession() =>
+        new SessionCatalog()
             .RegisterKind("smoke", static ctx => new SmokeKind(ctx))
-            .UseObserver(NullDriverObserver.Instance)
+            .UseObserver(NullSessionObserver.Instance)
             .Build();
 
     private static async Task<bool> CanConnectAsync(int port)
@@ -212,53 +239,61 @@ public static class Program
         await using var fake = new SmokeDevice();
         fake.Start();
 
-        await using var driver = new LiteDriverBuilder()
+        await using var session = new SessionCatalog()
             .RegisterKind("smoke", static ctx => new SmokeKind(ctx))
             // 静态工厂：codecId → 已编译类型，AOT 可静态分析
             .RegisterCodec("upper", static ctx => new UpperCodec(ctx))
             .Build();
 
-        var start = await driver.StartAsync(new DriverConfig
+        var start = await session.StartAsync(new SessionDescriptor
         {
-            Devices =
+            SessionId = "codec-dev",
+            KindId = "smoke",
+            // 仅给字符串键，不涉及类型名
+            CodecId = "upper",
+            Channels =
             [
-                new DeviceDescriptor
+                new ChannelDescriptor
                 {
-                    DeviceId = "codec-dev",
-                    KindId = "smoke",
+                    ChannelId = "conn",
+                    Direction = ChannelDirection.Client,
                     Endpoints = [new EndpointDescriptor { Host = "127.0.0.1", Port = fake.Port }],
-                    Retry = new RetryOptions { InitialMs = 50, MaxMs = 500, Jitter = 0, ConnectTimeoutMs = 2000 },
-                    // 仅给字符串键，不涉及类型名
-                    CodecId = "upper"
+                    Retry = new RetryOptions { InitialMs = 50, MaxMs = 500, Jitter = 0, ConnectTimeoutMs = 2000 }
                 }
             ]
         });
 
         Expect(start.Succeeded, "配置 codecId 后启动成功");
 
-        await driver.WaitUntilReadyAsync("codec-dev", TimeSpan.FromSeconds(10));
-        using var result = await driver.GetDevice("codec-dev").ExchangeAsync("PING"u8.ToArray(), TimeSpan.FromSeconds(5));
+        await session.WaitUntilReadyAsync("conn", TimeSpan.FromSeconds(10));
+        using var result = await session.ExchangeAsync("PING"u8.ToArray(), TimeSpan.FromSeconds(5));
 
         Expect(result.Disposition == CommandDisposition.Executed, "带 codec 的交换返回 Executed");
         Expect(result.Message.HasValue, "响应被 codec 解码成业务消息");
         Expect(result.Message.As<UpperMessage>().Text == "PONG", "解码结果符合 codec 约定");
 
         // 未注册的 codecId 必须在配置校验阶段被拒，而不是运行时静默降级
-        var bad = await driver.ApplyAsync(new DriverConfig
+        var badSession = new SessionCatalog()
+            .RegisterKind("smoke", static ctx => new SmokeKind(ctx))
+            .Build();
+        var bad = await badSession.StartAsync(new SessionDescriptor
         {
-            Devices =
+            SessionId = "codec-dev",
+            KindId = "smoke",
+            CodecId = "not-registered",
+            Channels =
             [
-                new DeviceDescriptor
+                new ChannelDescriptor
                 {
-                    DeviceId = "codec-dev",
-                    KindId = "smoke",
-                    Endpoints = [new EndpointDescriptor { Host = "127.0.0.1", Port = fake.Port }],
-                    CodecId = "not-registered"
+                    ChannelId = "conn",
+                    Direction = ChannelDirection.Client,
+                    Endpoints = [new EndpointDescriptor { Host = "127.0.0.1", Port = fake.Port }]
                 }
             ]
         });
         Expect(!bad.Succeeded && bad.Issues.Any(i => i.Code == "codec_unknown"),
             "未注册的 codecId 在配置校验阶段被拒");
+        await badSession.DisposeAsync();
     }
 
     /// <summary>
@@ -271,47 +306,50 @@ public static class Program
         await using var fake = new SmokeDevice();
         fake.Start();
 
-        await using var driver = new LiteDriverBuilder()
+        await using var session = new SessionCatalog()
             .RegisterKind("smoke", static ctx => new SmokeKind(ctx))
             .RegisterCodec("upper", static ctx => new UpperCodec(ctx))
-            .UseObserver(NullDriverObserver.Instance)
+            .UseObserver(NullSessionObserver.Instance)
             .Build();
 
-        var start = await driver.StartAsync(new DriverConfig
+        var start = await session.StartAsync(new SessionDescriptor
         {
+            SessionId = "pair",
+            KindId = "smoke",
+            CodecId = "upper",
+            DefaultWriteChannelId = "send",
             Channels =
             [
                 new ChannelDescriptor
                 {
-                    ChannelId = "pair",
-                    KindId = "smoke",
-                    CodecId = "upper",
-                    Sender = new ChannelSenderOptions
-                    {
-                        Endpoints = [new EndpointDescriptor { Host = "127.0.0.1", Port = fake.Port }],
-                        Retry = new RetryOptions { InitialMs = 50, MaxMs = 500, Jitter = 0, ConnectTimeoutMs = 2000 }
-                    },
-                    Receiver = new ChannelReceiverOptions { Host = "127.0.0.1", Port = 0 }
+                    ChannelId = "send",
+                    Direction = ChannelDirection.Client,
+                    Endpoints = [new EndpointDescriptor { Host = "127.0.0.1", Port = fake.Port }],
+                    Retry = new RetryOptions { InitialMs = 50, MaxMs = 500, Jitter = 0, ConnectTimeoutMs = 2000 }
+                },
+                new ChannelDescriptor
+                {
+                    ChannelId = "recv",
+                    Direction = ChannelDirection.Server,
+                    Host = "127.0.0.1",
+                    Port = 0
                 }
             ]
         });
 
-        Expect(start.Succeeded, "双通道配置展开并启动");
+        Expect(start.Succeeded, "单 Session 双通道配置启动成功");
+        Expect(session.ChannelIds.Count == 2, "Session 内部持有两条通道");
 
-        var channel = driver.GetChannel("pair");
-        Expect(channel.IsValid && channel.HasSender && channel.HasReceiver, "通道句柄同时具备收发两侧");
-        Expect(driver.GetChannelIds().Contains("pair"), "通道标识登记进配置");
+        await session.WaitUntilReadyAsync("send", TimeSpan.FromSeconds(10));
+        Expect(session.GetChannelState("send") == LinkState.Ready, "发送通道进入 Ready");
 
-        await channel.WaitUntilSenderReadyAsync(TimeSpan.FromSeconds(10));
-        Expect(channel.SenderState == LinkState.Ready, "发送侧进入 Ready");
-
-        using var result = await channel.ExchangeMessageAsync(
+        using var result = await session.ExchangeMessageAsync(
             PayloadMessage.From(new UpperMessage("ping")), TimeSpan.FromSeconds(5));
-        Expect(result.Disposition == CommandDisposition.Executed, "通道上的消息交换返回 Executed");
+        Expect(result.Disposition == CommandDisposition.Executed, "会话上的消息交换返回 Executed");
         Expect(result.Message.HasValue && result.Message.As<UpperMessage>().Text == "PONG",
-            "通道交换的响应经 codec 解码");
+            "交换的响应经 codec 解码");
 
-        Expect(channel.ReceiverPort > 0, "接收侧绑定真实端口");
+        Expect(session.GetBoundPort("recv") > 0, "接收通道绑定真实端口");
     }
 
     private static void Expect(bool condition, string what)
@@ -334,10 +372,10 @@ internal sealed class SmokeKind : IDeviceKind
 
     public SmokeKind(in ProtocolContext context) => _maxFrameSize = context.Limits.MaxFrameSize;
 
-    public ISessionProtocol CreateProtocol(in ProtocolContext context) => new SmokeProtocol(_maxFrameSize);
+    public IProtocolStack CreateProtocol(in ProtocolContext context) => new SmokeProtocol(_maxFrameSize);
 }
 
-internal sealed class SmokeProtocol : ISessionProtocol
+internal sealed class SmokeProtocol : IProtocolStack
 {
     private readonly LengthPrefixFrameEncoder _encoder = new(2, bigEndian: true, lengthIncludesHeader: false);
 
@@ -361,10 +399,14 @@ internal sealed class SmokeDevice : IAsyncDisposable
     private readonly TcpListener _listener;
     private readonly CancellationTokenSource _cts = new();
     private Task? _loop;
+    private int _connections;
 
     public SmokeDevice() => _listener = new TcpListener(IPAddress.Loopback, 0);
 
     public int Port { get; private set; }
+
+    /// <summary>累计接受过的连接数，用于断言"停止后不再重连"。</summary>
+    public int TotalConnections => Volatile.Read(ref _connections);
 
     public void Start()
     {
@@ -389,6 +431,7 @@ internal sealed class SmokeDevice : IAsyncDisposable
                 return;
             }
 
+            Interlocked.Increment(ref _connections);
             _ = Task.Run(() => ServeAsync(client));
         }
     }

@@ -226,7 +226,7 @@ public sealed class DelimitedKindTests
     public void CreateFactory_ShouldFixMarkersAtRegistration()
     {
         var factory = DelimitedKind.CreateFactory("02", "03");
-        var ctx = new ProtocolContext("d", ConnectionDirection.Outbound, new DriverLimits(), null);
+        var ctx = new ProtocolContext("d", ConnectionDirection.Client, new SessionLimits(), null);
         var kind = factory(ctx);
         var protocol = kind.CreateProtocol(ctx);
 
@@ -291,8 +291,8 @@ public sealed class DelimitedKindTests
     public void Kind_ShouldReadMarkersFromConfig()
     {
         var json = System.Text.Json.JsonSerializer.Deserialize(
-            """{"start":"AA","end":"BBCC"}""", LiteDriverJsonContext.Default.JsonElement);
-        var ctx = new ProtocolContext("d", ConnectionDirection.Outbound, new DriverLimits(), json);
+            """{"start":"AA","end":"BBCC"}""", SessionJsonContext.Default.JsonElement);
+        var ctx = new ProtocolContext("d", ConnectionDirection.Client, new SessionLimits(), json);
 
         var kind = (DelimitedKind)new DelimitedKind(ctx);
         Assert.Equal("AA", Convert.ToHexString(kind.MarkerStart));

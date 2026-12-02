@@ -52,7 +52,7 @@ internal sealed class KindRegistry
     /// 为一条新物理连接创建协议栈。每次调用都走工厂委托，返回全新实例；
     /// 绝不缓存 kind 实例或跨连接复用有状态对象。
     /// </summary>
-    internal ISessionProtocol CreateProtocol(string kindId, in ProtocolContext context)
+    internal IProtocolStack CreateProtocol(string kindId, in ProtocolContext context)
     {
         if (!_map.TryGetValue(kindId, out var registration))
         {

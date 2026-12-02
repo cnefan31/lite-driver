@@ -82,7 +82,7 @@ public interface IChaosPolicy
     bool ShouldFailConnect(string host, int port) => false;
 
     /// <summary>接受连接后是否立即断开。</summary>
-    bool ShouldDropAfterAccept(string listenerId) => false;
+    bool ShouldDropAfterAccept(string channelId) => false;
 
     /// <summary>发包时是否故意拆成小块（制造半帧）。</summary>
     bool ShouldFragmentWrites => false;
@@ -97,42 +97,45 @@ public sealed class NullChaosPolicy : IChaosPolicy
 /// <summary>
 /// 出站监督器：一条逻辑设备一条链路。唯一负责拨号、握手、心跳判死、退避重连与 Epoch 递增。
 /// </summary>
-internal sealed class OutboundSupervisor : IAsyncDisposable
+internal sealed class ClientChannel : IAsyncDisposable
 {
-    private readonly FrozenDevice _config;
+    private readonly FrozenSession _session;
+    private readonly FrozenChannel _channel;
     private readonly KindRegistry _kinds;
     private readonly Protocol.PayloadCodecRegistry _codecs;
-    private readonly DriverLimits _limits;
+    private readonly SessionLimits _limits;
     private readonly ITransportFactory _transport;
     private readonly IEndpointResolver _resolver;
     private readonly IChaosPolicy _chaos;
     private readonly TimeProvider _time;
-    private readonly Action<DriverEvent> _emit;
+    private readonly Action<SessionEvent> _emit;
     private readonly SemaphoreSlim _exchangeGate;
     private readonly CancellationTokenSource _lifetime;
     private readonly List<Task> _background = [];
     private Task? _supervisor;
-    private SessionRunner? _current;
+    private ChannelConnection? _current;
     private long _epoch;
     private int _connectionCounter;
     private long _generation;
     private volatile bool _stopping;
     private long _endpointCursor;
 
-    internal OutboundSupervisor(
-        FrozenDevice config,
+    internal ClientChannel(
+        FrozenSession session,
+        FrozenChannel channel,
         long generation,
         KindRegistry kinds,
         Protocol.PayloadCodecRegistry codecs,
-        DriverLimits limits,
+        SessionLimits limits,
         ITransportFactory transport,
         IEndpointResolver resolver,
         IChaosPolicy chaos,
         TimeProvider time,
-        Action<DriverEvent> emit,
+        Action<SessionEvent> emit,
         CancellationToken lifetime)
     {
-        _config = config;
+        _session = session;
+        _channel = channel;
         _generation = generation;
         _kinds = kinds;
         _codecs = codecs;
@@ -146,13 +149,16 @@ internal sealed class OutboundSupervisor : IAsyncDisposable
         _lifetime = CancellationTokenSource.CreateLinkedTokenSource(lifetime);
     }
 
-    public string DeviceId => _config.DeviceId;
+    public string ChannelId => _channel.ChannelId;
 
     public long Generation => Interlocked.Read(ref _generation);
 
+    /// <summary>当前连接代：每次物理建连递增，重连后必然变化。无连接时为 0。</summary>
+    public long Epoch => Interlocked.Read(ref _epoch);
+
     public LinkState State { get; private set; } = LinkState.Idle;
 
-    public SessionRunner? Current => Volatile.Read(ref _current);
+    public ChannelConnection? Current => Volatile.Read(ref _current);
 
     internal void UpdateGeneration(long generation) => Interlocked.Exchange(ref _generation, generation);
 
@@ -163,7 +169,7 @@ internal sealed class OutboundSupervisor : IAsyncDisposable
 
     private async Task SuperviseAsync()
     {
-        if (_config.Heartbeat.Enabled)
+        if (_session.Heartbeat.Enabled)
         {
             // 该设备种类是否真的支持应用层心跳，在建连后才能判断；此处先占位。
         }
@@ -193,7 +199,7 @@ internal sealed class OutboundSupervisor : IAsyncDisposable
             }
             catch (Exception ex)
             {
-                Emit(DriverEventKind.ProtocolFault, ex.GetType().Name + ":" + ex.Message, attempt);
+                Emit(SessionEventKind.ProtocolFault, ex.GetType().Name + ":" + ex.Message, attempt);
                 attempt++;
             }
 
@@ -203,14 +209,14 @@ internal sealed class OutboundSupervisor : IAsyncDisposable
             }
 
             SetState(LinkState.Retrying);
-            var delay = _config.Retry.Backoff(attempt);
-            if (_config.Retry.Jitter > 0)
+            var delay = _channel.Retry.Backoff(attempt);
+            if (_channel.Retry.Jitter > 0)
             {
-                var jitterFactor = 1 + ((Random.Shared.NextDouble() * 2 - 1) * _config.Retry.Jitter);
+                var jitterFactor = 1 + ((Random.Shared.NextDouble() * 2 - 1) * _channel.Retry.Jitter);
                 delay = TimeSpan.FromMilliseconds(Math.Max(1, delay.TotalMilliseconds * jitterFactor));
             }
 
-            Emit(DriverEventKind.RetryScheduled, "backoff", (long)delay.TotalMilliseconds);
+            Emit(SessionEventKind.RetryScheduled, "backoff", (long)delay.TotalMilliseconds);
             try
             {
                 await Task.Delay(delay, _time, _lifetime.Token).ConfigureAwait(false);
@@ -241,31 +247,31 @@ internal sealed class OutboundSupervisor : IAsyncDisposable
         }
         catch (Exception ex)
         {
-            Emit(DriverEventKind.Resolving, ex.GetType().Name, attempt);
+            Emit(SessionEventKind.Resolving, ex.GetType().Name, attempt);
             return false;
         }
 
         if (addresses.Length == 0)
         {
-            Emit(DriverEventKind.Resolving, "dns-empty", attempt);
+            Emit(SessionEventKind.Resolving, "dns-empty", attempt);
             return false;
         }
 
         var address = addresses[0];
         var remote = new IPEndPoint(address, endpoint.Port);
         SetState(LinkState.Connecting);
-        Emit(DriverEventKind.Connecting, endpoint.EndpointId, 0);
+        Emit(SessionEventKind.Connecting, endpoint.EndpointId, 0);
 
         if (_chaos.ShouldFailConnect(endpoint.Host, endpoint.Port))
         {
-            Emit(DriverEventKind.ProtocolFault, "chaos-connect-fail", attempt);
+            Emit(SessionEventKind.ProtocolFault, "chaos-connect-fail", attempt);
             return false;
         }
 
         Socket socket;
         try
         {
-            socket = await _transport.ConnectAsync(remote, _config.Retry.ConnectTimeout, _lifetime.Token)
+            socket = await _transport.ConnectAsync(remote, _channel.Retry.ConnectTimeout, _lifetime.Token)
                 .ConfigureAwait(false);
         }
         catch (OperationCanceledException)
@@ -274,7 +280,7 @@ internal sealed class OutboundSupervisor : IAsyncDisposable
         }
         catch (Exception ex)
         {
-            Emit(DriverEventKind.ProtocolFault, "connect:" + ex.GetType().Name, attempt);
+            Emit(SessionEventKind.ProtocolFault, "connect:" + ex.GetType().Name, attempt);
             return false;
         }
 
@@ -291,38 +297,38 @@ internal sealed class OutboundSupervisor : IAsyncDisposable
             }
         }
 
-        Emit(DriverEventKind.Connected, endpoint.EndpointId, 0);
+        Emit(SessionEventKind.Connected, endpoint.EndpointId, 0);
         SetState(LinkState.Handshaking);
 
         var epoch = Interlocked.Increment(ref _epoch);
         var connectionId = new ConnectionId(Interlocked.Increment(ref _connectionCounter));
-        ISessionProtocol protocol;
+        IProtocolStack protocol;
         try
         {
-            var context = new ProtocolContext(_config.DeviceId, ConnectionDirection.Outbound, _limits, _config.KindSettings);
-            protocol = _kinds.CreateProtocol(_config.KindId, context);
+            var context = new ProtocolContext(_channel.ChannelId, ConnectionDirection.Client, _limits, _session.KindSettings);
+            protocol = _kinds.CreateProtocol(_session.KindId, context);
         }
         catch (Exception ex)
         {
-            Emit(DriverEventKind.ProtocolFault, "kind-factory:" + ex.GetType().Name, 0);
+            Emit(SessionEventKind.ProtocolFault, "kind-factory:" + ex.GetType().Name, 0);
             socket.Dispose();
             return false;
         }
 
         // 按配置的 codecId 创建载荷编解码器（未配置则为 null，业务层直接拿裸帧）。
         Protocol.IPayloadCodec? codec = null;
-        if (!string.IsNullOrEmpty(_config.CodecId))
+        if (!string.IsNullOrEmpty(_session.CodecId))
         {
             var codecContext = new Protocol.PayloadCodecContext(
-                _config.CodecId!,
-                _config.DeviceId,
-                ConnectionDirection.Outbound,
+                _session.CodecId!,
+                _channel.ChannelId,
+                ConnectionDirection.Client,
                 _limits,
-                _config.CodecSettings);
-            codec = _codecs.Create(_config.CodecId!, codecContext);
+                _session.CodecSettings);
+            codec = _codecs.Create(_session.CodecId!, codecContext);
             if (codec is null)
             {
-                Emit(DriverEventKind.ProtocolFault, "codec-unresolved:" + _config.CodecId, 0);
+                Emit(SessionEventKind.ProtocolFault, "codec-unresolved:" + _session.CodecId, 0);
             }
         }
 
@@ -333,22 +339,22 @@ internal sealed class OutboundSupervisor : IAsyncDisposable
             protocol,
             _limits,
             _time,
-            _config.DeviceId,
+            _channel.ChannelId,
             null,
-            ConnectionDirection.Outbound,
-            _config.KindId,
+            ConnectionDirection.Client,
+            _session.KindId,
             codec);
 
-        var runner = new SessionRunner(
+        var runner = new ChannelConnection(
             ctx,
             _emit,
-            new FrozenHandshakeView(true, _config.Handshake.Timeout),
+            new FrozenHandshakeView(true, _session.Handshake.Timeout),
             new FrozenHeartbeatView(
-                _config.Heartbeat.Enabled,
-                _config.Heartbeat.Interval,
-                _config.Heartbeat.Misses,
-                _config.Heartbeat.Silent,
-                _config.Heartbeat.ResponseTimeout),
+                _session.Heartbeat.Enabled,
+                _session.Heartbeat.Interval,
+                _session.Heartbeat.Misses,
+                _session.Heartbeat.Silent,
+                _session.Heartbeat.ResponseTimeout),
             _lifetime.Token);
 
         Volatile.Write(ref _current, runner);
@@ -356,21 +362,21 @@ internal sealed class OutboundSupervisor : IAsyncDisposable
 
         // 等待握手完成（或无握手协议立即 Ready），失败即拆链。
         using var handshakeCts = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
-        handshakeCts.CancelAfter(_config.Handshake.Timeout);
+        handshakeCts.CancelAfter(_session.Handshake.Timeout);
         try
         {
             await runner.ReadyTask.WaitAsync(handshakeCts.Token).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is OperationCanceledException or InvalidOperationException)
         {
-            Emit(DriverEventKind.HandshakeFailed, "ready-wait", 0);
-            await TeardownAsync(runner, runTask, SessionEndReason.HandshakeTimeout, "handshake-failed")
+            Emit(SessionEventKind.HandshakeFailed, "ready-wait", 0);
+            await TeardownAsync(runner, runTask, ChannelEndReason.HandshakeTimeout, "handshake-failed")
                 .ConfigureAwait(false);
             return false;
         }
 
         SetState(LinkState.Ready);
-        Emit(DriverEventKind.Ready, endpoint.EndpointId, epoch);
+        Emit(SessionEventKind.Ready, endpoint.EndpointId, epoch);
         _background.Add(runTask);
         return true;
     }
@@ -378,7 +384,7 @@ internal sealed class OutboundSupervisor : IAsyncDisposable
     private FrozenEndpoint PickEndpoint(int attempt)
     {
         // 单端点直接返回；多端点按轮转，尝试次数越多越往后选（冷却与容错）。
-        var endpoints = _config.Endpoints;
+        var endpoints = _channel.Endpoints;
         if (endpoints.Length == 1)
         {
             return endpoints[0];
@@ -402,7 +408,7 @@ internal sealed class OutboundSupervisor : IAsyncDisposable
     }
 
     /// <summary>拆链：作废旧 epoch、排空 pending、关闭 socket、等待任务退出。</summary>
-    private async ValueTask TeardownAsync(SessionRunner runner, Task? runTask, SessionEndReason reason, string detail)
+    private async ValueTask TeardownAsync(ChannelConnection runner, Task? runTask, ChannelEndReason reason, string detail)
     {
         var ctx = runner.Context;
         if (!ctx.TryMarkClosed())
@@ -422,7 +428,7 @@ internal sealed class OutboundSupervisor : IAsyncDisposable
             }
             catch (Exception ex) when (ex is TimeoutException or OperationCanceledException or AggregateException)
             {
-                Emit(DriverEventKind.CleanupTimeout, "session-teardown", 0);
+                Emit(SessionEventKind.CleanupTimeout, "session-teardown", 0);
             }
         }
 
@@ -432,7 +438,7 @@ internal sealed class OutboundSupervisor : IAsyncDisposable
         }
 
         SetState(LinkState.Retrying);
-        Emit(DriverEventKind.SessionClosed, detail, (long)reason);
+        Emit(SessionEventKind.ConnectionClosed, detail, (long)reason);
         runner.ReleaseResources();
     }
 
@@ -444,14 +450,14 @@ internal sealed class OutboundSupervisor : IAsyncDisposable
         }
 
         State = state;
-        Emit(DriverEventKind.StateChanged, state.ToString(), (long)state);
+        Emit(SessionEventKind.StateChanged, state.ToString(), (long)state);
     }
 
-    private void Emit(DriverEventKind kind, string? detail, long value) => _emit(new DriverEvent
+    private void Emit(SessionEventKind kind, string? detail, long value) => _emit(new SessionEvent
     {
         Kind = kind,
-        Direction = ConnectionDirection.Outbound,
-        DeviceId = _config.DeviceId,
+        Direction = ConnectionDirection.Client,
+        SessionId = _session.SessionId, ChannelId = _channel.ChannelId,
         ConnectionId = Current?.Context.ConnectionId ?? default,
         Generation = Generation,
         Epoch = Current?.Context.Epoch ?? 0,
@@ -475,7 +481,7 @@ internal sealed class OutboundSupervisor : IAsyncDisposable
                 return CommandResult.None(CommandDisposition.NotSent, "not-ready", default, _epoch);
             }
 
-            var effective = timeout ?? _config.Heartbeat.ResponseTimeout;
+            var effective = timeout ?? _session.Heartbeat.ResponseTimeout;
             return await runner.ExchangeAsync(request, effective, ct).ConfigureAwait(false);
         }
         finally
@@ -522,7 +528,7 @@ internal sealed class OutboundSupervisor : IAsyncDisposable
         }
         catch (Exception ex)
         {
-            Emit(DriverEventKind.ProtocolFault, "encode:" + ex.GetType().Name, 0);
+            Emit(SessionEventKind.ProtocolFault, "encode:" + ex.GetType().Name, 0);
             return CommandResult.None(CommandDisposition.NotSent, "encode-failed", runner.Context.ConnectionId, runner.Context.Epoch);
         }
 
@@ -534,12 +540,12 @@ internal sealed class OutboundSupervisor : IAsyncDisposable
         var runner = Volatile.Read(ref _current);
         if (runner is null || State != LinkState.Ready)
         {
-            throw new InvalidOperationException($"设备 '{_config.DeviceId}' 当前不可写：{State}");
+            throw new InvalidOperationException($"设备 '{_channel.ChannelId}' 当前不可写：{State}");
         }
 
         if (!runner.TryEnqueue(frame.Span, out var sent))
         {
-            throw new InvalidOperationException($"设备 '{_config.DeviceId}' 写队列已满");
+            throw new InvalidOperationException($"设备 '{_channel.ChannelId}' 写队列已满");
         }
 
         if (sent is not null)
@@ -548,7 +554,7 @@ internal sealed class OutboundSupervisor : IAsyncDisposable
         }
     }
 
-    public SessionRunner? Runner => Volatile.Read(ref _current);
+    public ChannelConnection? Runner => Volatile.Read(ref _current);
 
     /// <summary>
     /// 沿当前连接发一条业务消息：先用本设备配置的 <c>codecId</c> 编码，再分帧写出。
@@ -599,7 +605,7 @@ internal sealed class OutboundSupervisor : IAsyncDisposable
         var runner = Volatile.Read(ref _current);
         if (runner is not null)
         {
-            await TeardownAsync(runner, _background.Count > 0 ? _background[^1] : null, SessionEndReason.LocalStop, "device-stopped")
+            await TeardownAsync(runner, _background.Count > 0 ? _background[^1] : null, ChannelEndReason.LocalStop, "device-stopped")
                 .ConfigureAwait(false);
         }
 
@@ -611,7 +617,7 @@ internal sealed class OutboundSupervisor : IAsyncDisposable
             }
             catch (Exception ex) when (ex is TimeoutException or AggregateException)
             {
-                Emit(DriverEventKind.CleanupTimeout, "supervisor", 0);
+                Emit(SessionEventKind.CleanupTimeout, "supervisor", 0);
             }
         }
 

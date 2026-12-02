@@ -6,7 +6,7 @@ using LiteDriver.Protocol;
 namespace LiteDriver.Sessions;
 
 /// <summary>会话结束原因。</summary>
-internal enum SessionEndReason
+internal enum ChannelEndReason
 {
     LocalStop,
     RemoteClosed,
@@ -39,11 +39,11 @@ internal sealed class ConnectionContext
         ConnectionId id,
         long epoch,
         System.Net.Sockets.Socket socket,
-        ISessionProtocol protocol,
-        DriverLimits limits,
+        IProtocolStack protocol,
+        SessionLimits limits,
         TimeProvider time,
-        string? deviceId,
-        string? listenerId,
+        string? sessionId,
+        string? channelId,
         ConnectionDirection direction,
         string kindId,
         Protocol.IPayloadCodec? codec = null)
@@ -54,8 +54,8 @@ internal sealed class ConnectionContext
         Protocol = protocol;
         Limits = limits;
         Time = time;
-        DeviceId = deviceId;
-        ListenerId = listenerId;
+        SessionId = sessionId;
+        ChannelId = channelId;
         Direction = direction;
         KindId = kindId;
         Codec = codec;
@@ -86,15 +86,15 @@ internal sealed class ConnectionContext
 
     public System.Net.Sockets.Socket Socket { get; }
 
-    public ISessionProtocol Protocol { get; }
+    public IProtocolStack Protocol { get; }
 
-    public DriverLimits Limits { get; }
+    public SessionLimits Limits { get; }
 
     public TimeProvider Time { get; }
 
-    public string? DeviceId { get; }
+    public string? SessionId { get; }
 
-    public string? ListenerId { get; }
+    public string? ChannelId { get; }
 
     public ConnectionDirection Direction { get; }
 
@@ -108,7 +108,7 @@ internal sealed class ConnectionContext
 
     public long OpenedAtTicks { get; }
 
-    public string TargetId => DeviceId ?? ListenerId ?? "-";
+    public string TargetId => SessionId ?? ChannelId ?? "-";
 
     public ChannelReader<OutboundFrame> WriteReader => _writeQueue.Reader;
 

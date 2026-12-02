@@ -9,14 +9,15 @@
 
 工业现场的 TCP 长连接，难点通常不是「怎样 `ConnectAsync`」，而是这些：
 
-| 现场问题 | LiteDriver 的处理 |
+| 现场问题 | 本库的处理 |
 | --- | --- |
 | 设备断电、拔网线、进程僵死，`Socket.Connected` 仍为 true | 不用 `Connected` 判活；`Ready` 必须晚于 TCP 建连、应用握手、身份确认 |
 | 断线后旧回调、旧半包、旧响应串进新连接 | 四层标识 `Generation / Epoch / ConnectionId / RequestId` 逐层隔离 |
 | 设备重启后同一请求收到上一次的响应 | 每个物理连接独立 decoder、缓冲区与在途表，跨 epoch 一律丢弃 |
 | 写命令超时后不知道设备到底执行了没 | 只返回 `SentOutcomeUnknown`，**绝不自动重放** |
 | 设备帧没有 requestId | 强制单在途串行，不做不可靠的并发关联 |
-| 配置热更新改错一个字段导致整片设备掉线 | 单写者事务：校验 → 冻结 → 预绑定 → 原子提交 → 停旧代，失败保持旧快照 |
+| 一台设备开两条连接分别收发时，代码到处判断谁是谁 | 一个 `Session` 封装一台设备的全部连接，业务只对它收发 |
+| 某台设备出问题牵连其它设备 | Session 之间无共享状态、无全局仲裁，互不影响 |
 | 裁剪后 AOT 发布成功但运行时缺类型 | 启动期冻结的显式工厂注册表，禁止反射与运行时代码生成 |
 
 ## 安装
@@ -37,7 +38,7 @@ dotnet add package LiteDriver.Hosting   # 需要通用主机集成时
 
 Hosting 包**只引用抽象包**，不引入任何运行时实现（不含 `Microsoft.Extensions.Hosting` 本体、不含 DI 容器实现、不含日志实现）。宿主自己决定用哪套实现。
 
-刻意不引用 `Microsoft.Extensions.Options`：本包不使用 `IOptions`，选项以 `LiteDriverHostOptions` POCO 显式传递。
+刻意不引用 `Microsoft.Extensions.Options`：本包不使用 `IOptions`，选项以 `SessionHostOptions` POCO 显式传递。
 
 ## 最小示例
 
@@ -46,39 +47,50 @@ using LiteDriver;
 using LiteDriver.Configuration;
 using LiteDriver.Protocol;
 
-// 1. 注册设备种类：kindId 是配置里的稳定字符串键，不是 CLR 类型名
-var driver = new LiteDriverBuilder()
-    .RegisterKind("my-protocol", static ctx => new MyDeviceKind(ctx))
-    .Build();
+// 1) 注册协议种类与编解码器（静态工厂：AOT 下全部实现编译期可达）
+var catalog = new SessionCatalog()
+    .RegisterKind("my-protocol", static ctx => new MyProtocolKind(ctx))
+    .RegisterCodec("my-codec", static ctx => new MyCodec(ctx))
+    // 2) 收到的消息交给这个委托
+    .OnMessage(async (message, ct) =>
+    {
+        var msg = message.Message.As<MyMessage>();
+        await message.Reply.SendMessageAsync(PayloadMessage.From(new MyAck(msg.Id)), ct);
+    });
 
-// 2. 启动并应用初始配置（不等待设备连上）
-await driver.StartAsync(new DriverConfig
+// 3) 一个 Session 对应一台设备
+await using var session = catalog.Build();
+
+await session.StartAsync(new SessionDescriptor
 {
-    Devices =
+    SessionId = "device-01",
+    KindId = "my-protocol",
+    CodecId = "my-codec",
+    Channels =
     [
-        new DeviceDescriptor
+        // 下发通道：本端主动拨号
+        new ChannelDescriptor
         {
-            DeviceId = "press-01",
-            KindId = "my-protocol",
-            Endpoints = [ new EndpointDescriptor { Host = "192.168.1.10", Port = 502 } ]
+            ChannelId = "cmd",
+            Direction = ChannelDirection.Client,
+            Endpoints = [new EndpointDescriptor { Host = "10.0.0.5", Port = 502 }]
+        },
+        // 上报通道：本端监听，由设备连入
+        new ChannelDescriptor
+        {
+            ChannelId = "report",
+            Direction = ChannelDirection.Server,
+            Port = 0
         }
-    ]
+    ],
+    DefaultWriteChannelId = "cmd"
 });
 
-// 3. 等链路可用后发一条命令
-await driver.WaitUntilReadyAsync("press-01", TimeSpan.FromSeconds(10));
-using var result = await driver.GetDevice("press-01")
-    .ExchangeAsync(requestBytes, TimeSpan.FromSeconds(5));
+// 4) 发送：默认走 cmd 通道
+await session.SendMessageAsync(PayloadMessage.From(new MyCommand(42)));
 
-switch (result.Disposition)
-{
-    case CommandDisposition.Executed:
-        // 设备已接受
-        break;
-    case CommandDisposition.SentOutcomeUnknown:
-        // 发出去了但结果未知：不要自动重放，先读回状态对账
-        break;
-}
+// 5) 交换：严格单在途，断链只返回 SentOutcomeUnknown，绝不自动重放
+using var result = await session.ExchangeAsync(payload, TimeSpan.FromSeconds(5));
 ```
 
 ## 通用主机集成
@@ -86,29 +98,15 @@ switch (result.Disposition)
 ```csharp
 var builder = Host.CreateApplicationBuilder(args);
 
-builder.Services.AddLiteDriver(
-    kinds => kinds.RegisterKind("my-protocol", static ctx => new MyDeviceKind(ctx)),
-    host  => host.InitialConfig = MyConfig.Load());
+builder.Services.AddSession(
+    catalog => catalog.RegisterKind("my-protocol", static ctx => new MyProtocolKind(ctx)),
+    host => host.InitialSession = MySessionConfig.Load());
 
 using var host = builder.Build();
 await host.RunAsync();
 ```
 
-`LiteDriverHostedService` 只转发启动与停止，不复制状态机、不扫描程序集。启动期配置非法会让主机启动失败，而不是带病运行。
-
-> **注意命名歧义**：命名空间 `LiteDriver` 与类 `LiteDriver` 同名。在**顶层语句**里写 `GetRequiredService<LiteDriver>()` 会被解析成命名空间并报 `CS0118`。
-> 两种规避写法（任选其一）：
->
-> ```csharp
-> // 1) 类型别名，最简洁
-> using Driver = LiteDriver.LiteDriver;
-> var driver = host.Services.GetRequiredService<Driver>();
->
-> // 2) 全局限定符
-> var driver = host.Services.GetRequiredService<global::LiteDriver.LiteDriver>();
-> ```
->
-> 若把代码写在 `namespace LiteDriver.SampleHost { ... }` 这类块内，则不受影响。
+`SessionHostedService` 只转发启动与停止，不复制状态机、不扫描程序集。启动期配置非法会让主机启动失败，而不是带病运行。
 
 ## 实现一个设备种类
 
@@ -144,16 +142,17 @@ public sealed class MyProtocol : ISessionProtocol
 
 ```csharp
 // 1) 启动期注册（工厂静态可分析）
-var driver = new LiteDriverBuilder()
+var catalog = new SessionCatalog()
     .RegisterKind("my-protocol", static ctx => new MyKind(ctx))
-    .RegisterCodec("my-codec", static ctx => new MyCodec(ctx))
-    .Build();
+    .RegisterCodec("my-codec", static ctx => new MyCodec(ctx));
+
+await using var session = catalog.Build();
 
 // 2) 配置里只写键名
-// { "deviceId": "d1", "kindId": "my-protocol", "codecId": "my-codec" }
+// { "sessionId": "d1", "kindId": "my-protocol", "codecId": "my-codec", "channels": [...] }
 
 // 3) 取强类型消息
-using var result = await handle.ExchangeAsync(payload, timeout);
+using var result = await session.ExchangeAsync(payload, timeout);
 if (result.Message.HasValue)
 {
     var msg = result.Message.As<MyMessage>();
@@ -176,10 +175,10 @@ if (result.Message.HasValue)
 
 ```csharp
 // 注册时固定：start=0x02, end=0x03
-builder.RegisterKind("stx-etx", DelimitedKind.CreateFactory("02", "03"), DelimitedKind.ValidateSettings);
+catalog.RegisterKind("stx-etx", DelimitedKind.CreateFactory("02", "03"), DelimitedKind.ValidateSettings);
 
 // 或交给配置文件：kindSettings = { "start": "02", "end": "03" }
-builder.RegisterKind("stx-etx", ctx => new DelimitedKind(ctx), DelimitedKind.ValidateSettings);
+catalog.RegisterKind("stx-etx", ctx => new DelimitedKind(ctx), DelimitedKind.ValidateSettings);
 ```
 
 起始与结束标记**至少配一个**，都支持多字节（如 `"03ff"`）与 `"0x02,0x03"` 这类写法：
@@ -192,54 +191,52 @@ builder.RegisterKind("stx-etx", ctx => new DelimitedKind(ctx), DelimitedKind.Val
 
 交付的帧**包含标记本身**；起始标记之前的垃圾字节会被静默丢弃并重新同步。
 
-## 双通道：一台设备收发各一条连接
+## 多通道：一个 Session 内的多条连接
 
-现场常见拓扑是设备开两条连接：一条只收命令、一条只上报。用 `Channels` 声明这种配对，
-比手工写一个设备加一个监听更直接：
+现场常见拓扑是设备开两条连接：一条只收命令、一条只上报。在 Session 模型里这不是特殊形态，
+只是 `Channels` 数组里有两条方向不同的通道——**连接始终封装在 Session 内部**：
 
 ```csharp
-await driver.StartAsync(new DriverConfig
+await session.StartAsync(new SessionDescriptor
 {
+    SessionId = "plc-1",
+    KindId = "modbus-like",
+    CodecId = "text",
     Channels =
     [
-        new ChannelDescriptor
+        new ChannelDescriptor                      // 主动拨号：下发
         {
-            ChannelId = "plc-1",        // 展开后同时是 DeviceId 与 ListenerId
-            KindId = "modbus-like",     // 两侧共用协议
-            CodecId = "text",           // 两侧共用编解码器
-            Sender = new ChannelSenderOptions            // 主动拨号：下发
-            {
-                Endpoints = [new EndpointDescriptor { Host = "192.168.1.10", Port = 502 }]
-            },
-            Receiver = new ChannelReceiverOptions { Port = 0 }   // 监听接入：上报
+            ChannelId = "cmd",
+            Direction = ChannelDirection.Client,
+            Endpoints = [new EndpointDescriptor { Host = "192.168.1.10", Port = 502 }]
+        },
+        new ChannelDescriptor                      // 监听接入：上报
+        {
+            ChannelId = "report",
+            Direction = ChannelDirection.Server,
+            Port = 0
         }
-    ]
+    ],
+    DefaultWriteChannelId = "cmd"
 });
 
-var ch = driver.GetChannel("plc-1");
+// 发送走默认写通道，不必每次指定
+await session.SendMessageAsync(PayloadMessage.From(new TextMessage("setpoint=42")));
 
-await ch.SendMessageAsync(PayloadMessage.From(new TextMessage("setpoint=42")));
-
-using var frame = await ch.ReceiveAsync(TimeSpan.FromSeconds(10));
-if (frame?.Message.HasValue == true)
-{
-    var reading = frame.Message.As<TextMessage>();
-}
+// 收到的上报由 OnMessage 回调送达，可用 ChannelId 区分来源
+// await session.SendMessageAsync("report", msg, ct) 可显式指定通道
 ```
-
-`Channels` 是书写层的便捷写法，不引入新的运行模型：每项展开成一条 `DeviceDescriptor` 与一条
-`ListenerDescriptor`（id 都等于 `ChannelId`），随后走与显式配置完全相同的校验、冻结与事务路径。
 
 | 要点 | 说明 |
 | --- | --- |
-| 共存 | `Devices` / `Listeners` / `Channels` 可混用；展开结果合并后统一校验 |
-| 单侧 | `Sender` 或 `Receiver` 留 `null` 即该侧不存在 |
-| 覆盖 | 侧级 `KindId`/`CodecId`/`KindSettings`/`CodecSettings` 非 `null` 即覆盖通道级 |
-| 禁用 codec | 侧级 `CodecId = ""` 表示该侧显式不用 codec；`null` 表示继承 |
-| 句柄 | `ChannelHandle` 不缓存资源，热更新与会话替换后自动指向新链路 |
-| 协议不变 | 分帧器、`IDeviceKind`、`IPayloadCodec` 沿用单通道的全部注册与配置方式 |
+| 通道数 | 任意条；单条、双条、多条都可，方向自由组合 |
+| 方向 | `Client` 本端拨号（可写、可交换）；`Server` 本端监听（收上报、可回写） |
+| 默认写通道 | `DefaultWriteChannelId` 指定；留空自动取第一条 `Client` 通道 |
+| 协议归属 | 帧解析器与编解码器属于 Session，全部通道共用 |
+| 连接维护 | 建连、重连、监听、接受、拆链全部由 Session 自己做 |
+| 独立性 | 无全局表、无跨会话端口仲裁；端口冲突由 OS bind 直接报错 |
 
-细节见 [docs/API.md 第十节](./docs/API.md#十双通道channels)。
+细节见 [docs/API.md](./docs/API.md)。
 
 ## 命令结果语义
 
@@ -257,9 +254,9 @@ if (frame?.Message.HasValue == true)
 - 一个 socket 任意时刻只有一个写循环，完整帧写完才释放写锁
 - 一个 socket 任意时刻只有一个读泵，decoder 不跨连接复用
 - 所有回调携带 epoch，旧 epoch 一律丢弃
-- 写队列、在途表、读缓冲、帧长、会话数全部有上限
+- 写队列、在途表、读缓冲、帧长、连接数全部有上限，逐 Session 独立
 - 主动 Stop 产生的关闭不触发重连
-- 心跳开启但协议未提供心跳实现时，显式报 `heartbeat-unsupported-by-kind`，不静默当作已启用
+- Session 之间无共享状态，一个设备出错不影响其它设备
 
 ## 文档
 

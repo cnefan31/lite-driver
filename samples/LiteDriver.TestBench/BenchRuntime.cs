@@ -19,8 +19,8 @@ public sealed class BenchRuntime : IAsyncDisposable
 {
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly ConcurrentQueue<BenchEvent> _recentEventDtos = new();
-    private LiteDriver? _client;
-    private LiteDriver? _server;
+    private Session? _client;
+    private Session? _server;
     private string _clientProtocolId = "length-prefix";
     private string _serverProtocolId = "length-prefix";
     private int _serverPort;
@@ -63,20 +63,22 @@ public sealed class BenchRuntime : IAsyncDisposable
             _clientProtocolId = clientProtocolId;
             _serverProtocolId = serverProtocolId;
 
-            // ---- 服务端驱动：只监听，接受客户端连入 ----
-            _server = BuildDriver(serverProtocolId);
-            var serverStart = await _server.StartAsync(new DriverConfig
+            // ---- 服务端会话：只监听，接受客户端连入 ----
+            _server = BuildSession(serverProtocolId);
+            var serverStart = await _server.StartAsync(new SessionDescriptor
             {
-                Listeners =
+                SessionId = "bench",
+                KindId = serverProtocolId,
+                Heartbeat = new HeartbeatOptions { Enabled = false },
+                Channels =
                 [
-                    new ListenerDescriptor
+                    new ChannelDescriptor
                     {
-                        ListenerId = "bench-server",
-                        KindId = serverProtocolId,
+                        ChannelId = "bench-server",
+                        Direction = ChannelDirection.Server,
                         Host = "127.0.0.1",
                         Port = port,
-                        MaxSessions = 8,
-                        Heartbeat = new HeartbeatOptions { Enabled = false }
+                        MaxConnections = 8
                     }
                 ]
             }, ct).ConfigureAwait(false);
@@ -88,25 +90,27 @@ public sealed class BenchRuntime : IAsyncDisposable
                 throw new InvalidOperationException("服务端驱动启动失败：" + msg);
             }
 
-            _serverPort = _server.GetListenerPorts().TryGetValue("bench-server", out var bound) ? bound : port;
+            _serverPort = _server.GetBoundPort("bench-server");
 
-            // ---- 客户端驱动：主动连服务端 ----
-            _client = BuildDriver(clientProtocolId);
-            var clientStart = await _client.StartAsync(new DriverConfig
+            // ---- 客户端会话：主动连服务端 ----
+            _client = BuildSession(clientProtocolId);
+            var clientStart = await _client.StartAsync(new SessionDescriptor
             {
-                Devices =
+                SessionId = "bench",
+                KindId = clientProtocolId,
+                Heartbeat = new HeartbeatOptions { Enabled = false },
+                Handshake = new HandshakeOptions { TimeoutMs = 3000 },
+                Channels =
                 [
-                    new DeviceDescriptor
+                    new ChannelDescriptor
                     {
-                        DeviceId = "bench-client",
-                        KindId = clientProtocolId,
-                        Endpoints =
-                        [
-                            new EndpointDescriptor { Host = "127.0.0.1", Port = _serverPort }
-                        ],
-                        Retry = new RetryOptions { InitialMs = 200, MaxMs = 1500, Jitter = 0.1, ConnectTimeoutMs = 2000 },
-                        Heartbeat = new HeartbeatOptions { Enabled = false },
-                        Handshake = new HandshakeOptions { TimeoutMs = 3000 }
+                        ChannelId = "bench-client",
+                        Direction = ChannelDirection.Client,
+                        Endpoints = [new EndpointDescriptor { Host = "127.0.0.1", Port = _serverPort }],
+                        Retry = new RetryOptions
+                        {
+                            InitialMs = 200, MaxMs = 1500, Jitter = 0.1, ConnectTimeoutMs = 2000
+                        }
                     }
                 ]
             }, ct).ConfigureAwait(false);
@@ -251,17 +255,17 @@ public sealed class BenchRuntime : IAsyncDisposable
         _ => frame.ToArray()
     };
 
-    private LiteDriver BuildDriver(string protocolId)
+    private Session BuildSession(string protocolId)
     {
         // 两个驱动都注册全部内置协议：切换协议只需改配置，无需重建驱动实例。
-        var builder = new LiteDriverBuilder();
+        var catalog = new SessionCatalog();
         foreach (var p in ProtocolCatalog.List)
         {
             var factory = p.Factory;
-            builder.RegisterKind(p.Id, ctx => factory(ctx));
+            catalog.RegisterKind(p.Id, ctx => factory(ctx));
         }
 
-        return builder.UseObserver(_observer).Build();
+        return catalog.UseObserver(_observer).Build();
     }
 
     public async Task<BenchStatus> StopAsync(CancellationToken ct)
@@ -313,10 +317,10 @@ public sealed class BenchRuntime : IAsyncDisposable
     {
         var clientState = LinkState.Stopped;
         var clientEpoch = 0L;
-        if (_client is not null && _client.TryGetDevice("bench-client", out var handle))
+        if (_client is not null)
         {
-            clientState = handle.State;
-            clientEpoch = handle.Epoch;
+            clientState = _client.GetChannelState("bench-client");
+            clientEpoch = _client.GetChannelEpoch("bench-client");
         }
 
         return new BenchStatus(
@@ -327,7 +331,7 @@ public sealed class BenchRuntime : IAsyncDisposable
             ServerProtocolId: _serverProtocolId,
             ClientState: clientState.ToString(),
             ClientEpoch: clientEpoch,
-            InboundSessions: _server?.GetListenerSessionCount("bench-server") ?? 0,
+            InboundSessions: _server?.GetConnectionCount("bench-server") ?? 0,
             RecentEvents: [.. _recentEventDtos]);
     }
 
@@ -348,7 +352,7 @@ public sealed class BenchRuntime : IAsyncDisposable
         try
         {
             await _client.WaitUntilReadyAsync("bench-client", TimeSpan.FromSeconds(10), ct).ConfigureAwait(false);
-            steps.Add(new CheckStep(true, "客户端链路 Ready", $"epoch={_client.GetDevice("bench-client").Epoch}"));
+            steps.Add(new CheckStep(true, "客户端链路 Ready", $"epoch={_client.GetChannelEpoch("bench-client")}"));
         }
         catch (Exception ex)
         {
@@ -361,7 +365,7 @@ public sealed class BenchRuntime : IAsyncDisposable
         var inbound = 0;
         while (DateTime.UtcNow < sessionDeadline)
         {
-            inbound = _server.GetListenerSessionCount("bench-server");
+            inbound = _server.GetConnectionCount("bench-server");
             if (inbound > 0)
             {
                 break;
@@ -378,7 +382,7 @@ public sealed class BenchRuntime : IAsyncDisposable
 
         // 3) 客户端发出请求并拿到响应
         var payload = Encoding.UTF8.GetBytes(message);
-        using var result = await _client.GetDevice("bench-client")
+        using var result = await _client
             .ExchangeAsync(payload, TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
 
         var executed = result.Disposition == CommandDisposition.Executed;
@@ -516,13 +520,13 @@ public sealed class BenchRuntime : IAsyncDisposable
         }
     }
 
-    internal void RecordEvent(in DriverEvent e)
+    internal void RecordEvent(in SessionEvent e)
     {
         _recentEventDtos.Enqueue(new BenchEvent(
             e.Kind.ToString(),
             e.Direction.ToString(),
-            e.DeviceId,
-            e.ListenerId,
+            e.SessionId,
+            e.ChannelId,
             e.ConnectionId.Value,
             e.Generation,
             e.Epoch,
@@ -541,13 +545,13 @@ public sealed class BenchRuntime : IAsyncDisposable
 }
 
 /// <summary>把驱动事件收进测试台环形缓冲。</summary>
-internal sealed class BenchObserver : IDriverObserver
+internal sealed class BenchObserver : ISessionObserver
 {
     private readonly BenchRuntime _runtime;
 
     public BenchObserver(BenchRuntime runtime) => _runtime = runtime;
 
-    public void OnEvent(in DriverEvent e) => _runtime.RecordEvent(e);
+    public void OnEvent(in SessionEvent e) => _runtime.RecordEvent(e);
 }
 
 /// <summary>测试台状态。</summary>

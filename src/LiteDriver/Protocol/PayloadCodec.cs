@@ -153,7 +153,7 @@ public sealed class PayloadCodecRegistry
         return this;
     }
 
-    /// <summary>冻结注册表。由 <c>LiteDriverBuilder.Build()</c> 调用。</summary>
+    /// <summary>冻结注册表。由 <c>SessionCatalog.Build()</c> 调用。</summary>
     internal void Freeze() => _frozen = true;
 
     internal bool Contains(string codecId) => _factories.ContainsKey(codecId);
@@ -183,7 +183,7 @@ public readonly struct PayloadCodecContext
         string codecId,
         string targetId,
         ConnectionDirection direction,
-        DriverLimits limits,
+        SessionLimits limits,
         JsonElement? codecSettings)
     {
         CodecId = codecId;
@@ -196,13 +196,13 @@ public readonly struct PayloadCodecContext
     /// <summary>codec 自己的标识。</summary>
     public string CodecId { get; }
 
-    /// <summary>出站时是 DeviceId，入站时是 ListenerId。</summary>
+    /// <summary>出站时是 SessionId，入站时是 ChannelId。</summary>
     public string TargetId { get; }
 
     public ConnectionDirection Direction { get; }
 
     /// <summary>已冻结的资源上限。</summary>
-    public DriverLimits Limits { get; }
+    public SessionLimits Limits { get; }
 
     /// <summary>codec 私有参数，已 Clone，可安全长期持有。</summary>
     public JsonElement? CodecSettings { get; }
@@ -220,7 +220,7 @@ public readonly struct PayloadCodecContext
         string codecId,
         string targetId,
         ConnectionDirection direction,
-        DriverLimits? limits = null,
+        SessionLimits? limits = null,
         JsonElement? codecSettings = null) =>
-        new(codecId, targetId, direction, limits ?? new DriverLimits(), codecSettings);
+        new(codecId, targetId, direction, limits ?? new SessionLimits(), codecSettings);
 }

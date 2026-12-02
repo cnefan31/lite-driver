@@ -10,13 +10,13 @@ namespace LiteDriver.Sessions;
 /// 一条已建立物理连接的运行器：单读泵 + 单写泵 + 可选心跳 + 握手。
 /// 实例与 <see cref="ConnectionContext"/> 一一对应，连接关闭即整体作废。
 /// </summary>
-internal sealed class SessionRunner
+internal sealed class ChannelConnection
 {
     private readonly ConnectionContext _ctx;
-    private readonly Action<DriverEvent> _emit;
+    private readonly Action<SessionEvent> _emit;
     private readonly Channel<InboundFrame> _pushQueue;
     private readonly CancellationTokenSource _cts;
-    private readonly TaskCompletionSource<SessionEndReason> _ended =
+    private readonly TaskCompletionSource<ChannelEndReason> _ended =
         new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly TaskCompletionSource<bool> _ready =
         new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -29,9 +29,9 @@ internal sealed class SessionRunner
     private bool _handshakeDone;
     private int _endedFlag;
 
-    internal SessionRunner(
+    internal ChannelConnection(
         ConnectionContext ctx,
-        Action<DriverEvent> emit,
+        Action<SessionEvent> emit,
         FrozenHandshakeView handshake,
         FrozenHeartbeatView heartbeat,
         CancellationToken lifetimeToken)
@@ -44,7 +44,7 @@ internal sealed class SessionRunner
         _accumulated = 0;
         _cts = CancellationTokenSource.CreateLinkedTokenSource(lifetimeToken);
         _singleFlight = new SemaphoreSlim(1, 1);
-        _pushQueue = Channel.CreateBounded<InboundFrame>(new BoundedChannelOptions(ctx.Limits.MaxPushQueue)
+        _pushQueue = Channel.CreateBounded<InboundFrame>(new BoundedChannelOptions(ctx.Limits.MaxMessageQueue)
         {
             FullMode = BoundedChannelFullMode.DropOldest,
             SingleReader = false,
@@ -60,7 +60,7 @@ internal sealed class SessionRunner
 
     public ChannelReader<InboundFrame> PushReader => _pushQueue.Reader;
 
-    public Task<SessionEndReason> Completion => _ended.Task;
+    public Task<ChannelEndReason> Completion => _ended.Task;
 
     /// <summary>握手完成时成功；会话提前结束时以异常方式结束。</summary>
     public Task ReadyTask => _ready.Task;
@@ -76,8 +76,8 @@ internal sealed class SessionRunner
             _ctx.Protocol.Initializer.WriteHandshake(writer);
             if (writer.WrittenCount > 0 && !TryEnqueue(writer.WrittenSpan, out _))
             {
-                Emit(DriverEventKind.HandshakeFailed, "handshake-enqueue-failed", 0);
-                RequestStop(SessionEndReason.HandshakeRejected);
+                Emit(SessionEventKind.HandshakeFailed, "handshake-enqueue-failed", 0);
+                RequestStop(ChannelEndReason.HandshakeRejected);
             }
         }
         else
@@ -90,7 +90,7 @@ internal sealed class SessionRunner
     }
 
     /// <summary>请求结束当前会话（幂等）。</summary>
-    public void RequestStop(SessionEndReason reason)
+    public void RequestStop(ChannelEndReason reason)
     {
         if (Interlocked.Exchange(ref _endedFlag, 1) == 0)
         {
@@ -125,26 +125,26 @@ internal sealed class SessionRunner
                 }
                 catch (OperationCanceledException)
                 {
-                    RequestStop(SessionEndReason.LocalStop);
+                    RequestStop(ChannelEndReason.LocalStop);
                     return;
                 }
                 catch (SocketException ex)
                 {
-                    RequestStop(SessionEndReason.RemoteClosed);
-                    Emit(DriverEventKind.SessionClosed, ex.SocketErrorCode.ToString(), (long)ex.SocketErrorCode);
+                    RequestStop(ChannelEndReason.RemoteClosed);
+                    Emit(SessionEventKind.ConnectionClosed, ex.SocketErrorCode.ToString(), (long)ex.SocketErrorCode);
                     return;
                 }
                 catch (ObjectDisposedException)
                 {
-                    RequestStop(SessionEndReason.LocalStop);
+                    RequestStop(ChannelEndReason.LocalStop);
                     return;
                 }
 
                 if (read == 0)
                 {
                     // 对端优雅关闭：Receive 返回 0 是最确定的拆链信号。
-                    Emit(DriverEventKind.SessionClosed, "peer-closed", 0);
-                    RequestStop(SessionEndReason.RemoteClosed);
+                    Emit(SessionEventKind.ConnectionClosed, "peer-closed", 0);
+                    RequestStop(ChannelEndReason.RemoteClosed);
                     return;
                 }
 
@@ -154,7 +154,7 @@ internal sealed class SessionRunner
                     RequestStop(stopReason);
                     if (stopDetail is not null)
                     {
-                        Emit(DriverEventKind.SessionClosed, stopDetail, 0);
+                        Emit(SessionEventKind.ConnectionClosed, stopDetail, 0);
                     }
 
                     return;
@@ -168,16 +168,16 @@ internal sealed class SessionRunner
     }
 
     /// <summary>把新字节拼进半帧缓存并逐帧分发。返回 <c>false</c> 表示必须拆链。</summary>
-    private bool AppendAndDrain(ReadOnlySpan<byte> incoming, out SessionEndReason reason, out string? detail)
+    private bool AppendAndDrain(ReadOnlySpan<byte> incoming, out ChannelEndReason reason, out string? detail)
     {
-        reason = SessionEndReason.Fault;
+        reason = ChannelEndReason.Fault;
         detail = null;
 
         if (_accumulated + incoming.Length > _ctx.Limits.MaxFrameSize)
         {
-            reason = SessionEndReason.FrameLimit;
+            reason = ChannelEndReason.FrameLimit;
             detail = "frame-limit";
-            Emit(DriverEventKind.FrameLimitExceeded, "accumulate-overflow", _accumulated + incoming.Length);
+            Emit(SessionEventKind.FrameLimitExceeded, "accumulate-overflow", _accumulated + incoming.Length);
             return false;
         }
 
@@ -213,9 +213,9 @@ internal sealed class SessionRunner
 
                 if (!_handshakeDone && _ctx.Time.GetUtcNow().UtcTicks > _handshakeDeadlineTicks)
                 {
-                    reason = SessionEndReason.HandshakeTimeout;
+                    reason = ChannelEndReason.HandshakeTimeout;
                     detail = "handshake-timeout";
-                    Emit(DriverEventKind.HandshakeFailed, detail, 0);
+                    Emit(SessionEventKind.HandshakeFailed, detail, 0);
                     return false;
                 }
 
@@ -224,15 +224,15 @@ internal sealed class SessionRunner
 
             if (result == FrameDecodeResult.Fatal)
             {
-                reason = SessionEndReason.FrameLimit;
+                reason = ChannelEndReason.FrameLimit;
                 detail = "fatal-frame";
-                Emit(DriverEventKind.FrameLimitExceeded, detail, _accumulated);
+                Emit(SessionEventKind.FrameLimitExceeded, detail, _accumulated);
                 return false;
             }
 
             if (!Dispatch(frame, out detail))
             {
-                reason = SessionEndReason.HandshakeRejected;
+                reason = ChannelEndReason.HandshakeRejected;
                 return false;
             }
 
@@ -269,13 +269,13 @@ internal sealed class SessionRunner
             catch (PayloadDecodeException ex)
             {
                 detail = "payload-decode: " + ex.Message;
-                Emit(DriverEventKind.ProtocolFault, detail, frame.Length);
+                Emit(SessionEventKind.ProtocolFault, detail, frame.Length);
                 return false;
             }
             catch (Exception ex)
             {
                 detail = "payload-codec-crash: " + ex.GetType().Name;
-                Emit(DriverEventKind.ProtocolFault, detail, frame.Length);
+                Emit(SessionEventKind.ProtocolFault, detail, frame.Length);
                 return false;
             }
         }
@@ -289,13 +289,13 @@ internal sealed class SessionRunner
                     return true;
                 case HandshakeVerdict.Rejected:
                     detail = "handshake-rejected";
-                    Emit(DriverEventKind.HandshakeFailed, detail, 0);
+                    Emit(SessionEventKind.HandshakeFailed, detail, 0);
                     return false;
                 case HandshakeVerdict.Completed:
                     _handshakeDone = true;
                     _ctx.Protocol.Initializer.OnHandshakeCompleted();
                     _ready.TrySetResult(true);
-                    Emit(DriverEventKind.Ready, "handshake-completed", 0);
+                    Emit(SessionEventKind.Ready, "handshake-completed", 0);
                     return true;
                 default:
                     detail = "handshake-unknown";
@@ -313,7 +313,7 @@ internal sealed class SessionRunner
         // 一切帧都应作为上报数据交付给应用。
         // 注意：入站若误走响应策略，帧仍会进入推送队列（不丢数据），
         // 但会为每一帧多发一次 UnknownFrame 事件，污染告警与指标。
-        if (_ctx.Direction == ConnectionDirection.Outbound && _ctx.Protocol.Response.IsResponse(frame))
+        if (_ctx.Direction == ConnectionDirection.Client && _ctx.Protocol.Response.IsResponse(frame))
         {
             if (_ctx.InFlightReader.TryRead(out var pending))
             {
@@ -328,7 +328,7 @@ internal sealed class SessionRunner
                 return true;
             }
 
-            Emit(DriverEventKind.UnknownFrame, "no-pending", frame.Length);
+            Emit(SessionEventKind.UnknownFrame, "no-pending", frame.Length);
         }
 
         var rented = ArrayPool<byte>.Shared.Rent(frame.Length);
@@ -337,7 +337,7 @@ internal sealed class SessionRunner
         if (!_pushQueue.Writer.TryWrite(item))
         {
             item.Dispose();
-            Emit(DriverEventKind.FrameDropped, "push-queue-full", frame.Length);
+            Emit(SessionEventKind.FrameDropped, "push-queue-full", frame.Length);
         }
 
         return true;
@@ -366,8 +366,8 @@ internal sealed class SessionRunner
                 }
                 catch (Exception ex) when (ex is SocketException or ObjectDisposedException or OperationCanceledException)
                 {
-                    Emit(DriverEventKind.SessionClosed, "send-failed", 0);
-                    RequestStop(ex is OperationCanceledException ? SessionEndReason.LocalStop : SessionEndReason.RemoteClosed);
+                    Emit(SessionEventKind.ConnectionClosed, "send-failed", 0);
+                    RequestStop(ex is OperationCanceledException ? ChannelEndReason.LocalStop : ChannelEndReason.RemoteClosed);
                 }
                 finally
                 {
@@ -397,7 +397,7 @@ internal sealed class SessionRunner
         {
             // 配置要求应用层心跳，但该设备种类未提供心跳实现：这属能力不匹配，
             // 必须显式告警，不能静默当作已启用。
-            Emit(DriverEventKind.ProtocolFault, "heartbeat-unsupported-by-kind", 0);
+            Emit(SessionEventKind.ProtocolFault, "heartbeat-unsupported-by-kind", 0);
         }
 
         if (_ctx.Protocol.Heartbeat is null || !_heartbeat.Enabled)
@@ -428,8 +428,8 @@ internal sealed class SessionRunner
                 var now = _ctx.Time.GetUtcNow().UtcTicks;
                 if (_heartbeat.Silent > TimeSpan.Zero && now - _ctx.LastInboundTicks > _heartbeat.Silent.Ticks)
                 {
-                    Emit(DriverEventKind.HeartbeatTimeout, "silent", _ctx.HeartbeatMisses);
-                    RequestStop(SessionEndReason.HeartbeatTimeout);
+                    Emit(SessionEventKind.HeartbeatTimeout, "silent", _ctx.HeartbeatMisses);
+                    RequestStop(ChannelEndReason.HeartbeatTimeout);
                     return;
                 }
 
@@ -438,15 +438,15 @@ internal sealed class SessionRunner
                 _ctx.Protocol.Heartbeat.WriteProbe(sequence, buffer);
                 if (!TryEnqueue(buffer.WrittenSpan, out _))
                 {
-                    Emit(DriverEventKind.SendBackpressure, "heartbeat", 0);
+                    Emit(SessionEventKind.SendBackpressure, "heartbeat", 0);
                     continue;
                 }
 
                 var misses = _ctx.HeartbeatMisses + 1;
                 if (misses >= _heartbeat.Misses)
                 {
-                    Emit(DriverEventKind.HeartbeatTimeout, "misses", misses);
-                    RequestStop(SessionEndReason.HeartbeatTimeout);
+                    Emit(SessionEventKind.HeartbeatTimeout, "misses", misses);
+                    RequestStop(ChannelEndReason.HeartbeatTimeout);
                     return;
                 }
 
@@ -489,7 +489,7 @@ internal sealed class SessionRunner
         catch (Exception ex)
         {
             error = "encode:" + ex.GetType().Name;
-            Emit(DriverEventKind.ProtocolFault, error, 0);
+            Emit(SessionEventKind.ProtocolFault, error, 0);
             return false;
         }
 
@@ -516,7 +516,7 @@ internal sealed class SessionRunner
         var length = writer.WrittenCount;
         if (length > _ctx.Limits.MaxFrameSize)
         {
-            Emit(DriverEventKind.FrameLimitExceeded, "encode-overflow", length);
+            Emit(SessionEventKind.FrameLimitExceeded, "encode-overflow", length);
             return false;
         }
 
@@ -531,7 +531,7 @@ internal sealed class SessionRunner
 
         ArrayPool<byte>.Shared.Return(rented);
         sent = null;
-        Emit(DriverEventKind.SendBackpressure, "queue-full", 0);
+        Emit(SessionEventKind.SendBackpressure, "queue-full", 0);
         return false;
     }
 
@@ -620,7 +620,7 @@ internal sealed class SessionRunner
         {
             pending.Completion.TrySetResult(CommandResult.None(
                 CommandDisposition.SentOutcomeUnknown, errorCode, _ctx.ConnectionId, _ctx.Epoch));
-            Emit(DriverEventKind.PendingAbandoned, errorCode, 0);
+            Emit(SessionEventKind.PendingAbandoned, errorCode, 0);
         }
 
         _pushQueue.Writer.TryComplete();
@@ -651,12 +651,12 @@ internal sealed class SessionRunner
         _cts.Dispose();
     }
 
-    internal void Emit(DriverEventKind kind, string? detail, long value) => _emit(new DriverEvent
+    internal void Emit(SessionEventKind kind, string? detail, long value) => _emit(new SessionEvent
     {
         Kind = kind,
         Direction = _ctx.Direction,
-        DeviceId = _ctx.DeviceId,
-        ListenerId = _ctx.ListenerId,
+        SessionId = _ctx.SessionId,
+        ChannelId = _ctx.ChannelId,
         ConnectionId = _ctx.ConnectionId,
         Epoch = _ctx.Epoch,
         Endpoint = null,

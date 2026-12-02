@@ -2,7 +2,6 @@ using System.Buffers;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
-using System.Text.Json;
 using LiteDriver.Configuration;
 using LiteDriver.Protocol;
 
@@ -11,9 +10,8 @@ namespace LiteDriver.ChannelSample;
 /// <summary>
 /// 双通道示例：一台"设备"用两条 TCP 连接，一条接收命令、一条上报数据。
 /// <para>
-/// 本示例用一个进程内的模拟设备扮演现场设备：它既监听命令端口（供驱动拨号），
-/// 又主动连入驱动的上报端口（供驱动监听）。驱动侧只写一份
-/// <see cref="ChannelDescriptor"/>，收发都通过同一个 <see cref="ChannelHandle"/>。
+/// 驱动侧只创建一个 <see cref="Session"/>：它内部持有帧解析器、编解码器与两条通道，
+/// 业务只通过这个 Session 收发消息。两条连接都由 Session 自己维护。
 /// </para>
 /// </summary>
 public static class Program
@@ -22,100 +20,107 @@ public static class Program
 
     public static async Task<int> Main()
     {
-        Console.WriteLine("== LiteDriver 双通道示例 ==");
+        Console.WriteLine("== LiteDriver Session 双通道示例 ==");
 
         await using var device = new DualLinkDevice();
         device.Start();
         Console.WriteLine($"模拟设备命令端口 = {device.CommandPort}");
 
-        await using var driver = new LiteDriverBuilder()
+        // ---- 一个 Session，内部两条通道 ----
+        var catalog = new SessionCatalog()
             .RegisterKind("line-lp", static ctx => new LineKind(ctx))
             .RegisterCodec("text", static ctx => new TextCodec(ctx))
-            .Build();
+            .OnMessage(OnMessageAsync);
 
-        // ---- 一份配置描述收发两条链路 ----
-        var start = await driver.StartAsync(new DriverConfig
+        await using var session = catalog.Build();
+
+        var start = await session.StartAsync(new SessionDescriptor
         {
+            SessionId = "plc-1",
+            KindId = "line-lp",
+            CodecId = "text",
             Channels =
             [
+                // 下发通道：本端主动拨号
                 new ChannelDescriptor
                 {
-                    ChannelId = "plc-1",
-                    KindId = "line-lp",
-                    CodecId = "text",
-                    Sender = new ChannelSenderOptions
-                    {
-                        Endpoints = [new EndpointDescriptor { Host = "127.0.0.1", Port = device.CommandPort }],
-                        Retry = new RetryOptions { InitialMs = 200, MaxMs = 2000, Jitter = 0 },
-                        Heartbeat = new HeartbeatOptions { Enabled = false }
-                    },
-                    Receiver = new ChannelReceiverOptions { Host = "127.0.0.1", Port = 0 }
+                    ChannelId = "cmd",
+                    Direction = ChannelDirection.Client,
+                    Endpoints = [new EndpointDescriptor { Host = "127.0.0.1", Port = device.CommandPort }],
+                    Retry = new RetryOptions { InitialMs = 200, MaxMs = 2000, Jitter = 0 }
+                },
+
+                // 上报通道：本端监听，由设备连入
+                new ChannelDescriptor
+                {
+                    ChannelId = "report",
+                    Direction = ChannelDirection.Server,
+                    Host = "127.0.0.1",
+                    Port = 0
                 }
-            ]
+            ],
+            // 发送默认走 cmd 通道，不需要每次指定
+            DefaultWriteChannelId = "cmd"
         });
 
-        Check(start.Succeeded, "双通道配置应用成功：" + Describe(start.Issues));
+        Check(start.Succeeded, "Session 启动成功：" + start.Describe());
 
-        var channel = driver.GetChannel("plc-1");
-        Check(channel.HasSender && channel.HasReceiver, "通道同时具备发送侧与接收侧");
+        await session.WaitUntilReadyAsync("cmd", TimeSpan.FromSeconds(10));
+        Check(session.GetChannelState("cmd") == LinkState.Ready, "下发通道进入 Ready");
 
-        await channel.WaitUntilSenderReadyAsync(TimeSpan.FromSeconds(10));
-        Check(channel.SenderState == LinkState.Ready, "发送侧进入 Ready");
-        Console.WriteLine($"接收侧监听端口 = {channel.ReceiverPort}");
+        var reportPort = session.GetBoundPort("report");
+        Check(reportPort > 0, $"上报通道绑定真实端口 {reportPort}");
 
-        // ---- 发送侧：命令下发 ----
-        var sent = await channel.SendMessageAsync(PayloadMessage.From(new TextMessage("setpoint=42")));
-        Check(sent.Written, "发送侧下发命令：" + (sent.ErrorCode ?? "ok"));
+        // ---- 发送：走默认写通道 ----
+        var sent = await session.SendMessageAsync(PayloadMessage.From(new TextMessage("setpoint=42")));
+        Check(sent.Written, "通过 Session 下发命令：" + (sent.ErrorCode ?? "ok"));
+        Check(device.ReceivedCommands == 1, "设备侧收到 1 条命令");
 
-        // ---- 接收侧：设备主动上报 ----
-        // 上报任务内部会在写完之后等同一条会话上的应答，因此不能先 await 它，
-        // 否则「等应答」与「发应答」互相等待，双方都卡住。
+        // ---- 接收：设备主动上报，由 Session 回调推给业务 ----
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-        var reportTask = device.ReportAsync(channel.ReceiverPort, "temp=88.5", cts.Token);
+        var reportTask = device.ReportAsync(reportPort, "temp=88.5", cts.Token);
 
-        using (var frame = await channel.ReceiveAsync(TimeSpan.FromSeconds(10), cts.Token))
-        {
-            Check(frame is not null, "接收侧收到上报帧");
-            Check(frame?.Message.HasValue == true, "上报帧经 codec 解码为业务消息");
-            Check(frame?.Message.As<TextMessage>().Text == "temp=88.5", "上报内容符合预期");
-        }
-
-        // ---- 同一通道上回写应答（必须在 await reportTask 之前） ----
-        var replied = await channel.ReplyMessageAsync(PayloadMessage.From(new TextMessage("ack")), cts.Token);
-        Check(replied == 1, $"经通道向上报会话回写应答（{replied} 个会话）");
+        var received = await WaitForReportAsync(TimeSpan.FromSeconds(10));
+        Check(received is not null, "业务回调收到上报消息");
+        Check(received?.ChannelId == "report", "消息标明来源通道为 report");
+        Check(received?.Text == "temp=88.5", "上报内容经 codec 解码正确");
 
         await reportTask;
 
-        Check(device.ReceivedCommands == 1, "设备侧收到 1 条命令");
+        // 回调里已经回过 ack，这里只确认设备侧收到。
+        Check(device.ReceivedReply == "ack", $"设备侧收到应答：{device.ReceivedReply}");
 
-        // ---- 热更新配置后句柄依然有效 ----
-        var applied = await driver.ApplyAsync(new DriverConfig
-        {
-            Channels =
-            [
-                new ChannelDescriptor
-                {
-                    ChannelId = "plc-1",
-                    KindId = "line-lp",
-                    CodecId = "text",
-                    Sender = new ChannelSenderOptions
-                    {
-                        Endpoints = [new EndpointDescriptor { Host = "127.0.0.1", Port = device.CommandPort }],
-                        Retry = new RetryOptions { InitialMs = 200, MaxMs = 2000, Jitter = 0 },
-                        Heartbeat = new HeartbeatOptions { Enabled = false }
-                    },
-                    Receiver = new ChannelReceiverOptions { Host = "127.0.0.1", Port = 0 }
-                }
-            ]
-        });
-        Check(applied.Succeeded, "热更新配置成功");
-        Check(driver.GetChannel("plc-1").IsValid, "热更新后旧句柄仍然有效");
-
-        await driver.StopAsync();
-        Check(driver.State == RunState.Stopped, "驱动已停机");
+        await session.StopAsync();
+        Check(session.State == RunState.Stopped, "Session 已停止");
 
         Console.WriteLine(_failures == 0 ? "ALL CHECKS PASSED" : $"{_failures} CHECK(S) FAILED");
         return _failures == 0 ? 0 : 1;
+    }
+
+    /// <summary>业务侧的消息处理器：Session 收到任何通道的消息都会调到这里。</summary>
+    private static async ValueTask OnMessageAsync(SessionMessage message, CancellationToken ct)
+    {
+        var text = message.Message.As<TextMessage>().Text;
+        Console.WriteLine($"  [业务] 收到来自 {message.ChannelId} 的消息：{text}");
+
+        // 收到上报后回一条 ack；回写走「收到消息的那条连接」，无需自己找连接。
+        await message.Reply.SendMessageAsync(PayloadMessage.From(new TextMessage("ack")), ct);
+        _reportArrived.TrySetResult((message.ChannelId, text));
+    }
+
+    private static readonly TaskCompletionSource<(string ChannelId, string Text)> _reportArrived =
+        new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    private static async Task<(string ChannelId, string Text)?> WaitForReportAsync(TimeSpan timeout)
+    {
+        try
+        {
+            return await _reportArrived.Task.WaitAsync(timeout);
+        }
+        catch (TimeoutException)
+        {
+            return null;
+        }
     }
 
     private static void Check(bool condition, string what)
@@ -129,15 +134,12 @@ public static class Program
         _failures++;
         Console.WriteLine($"  FAIL  {what}");
     }
-
-    private static string Describe(IReadOnlyList<ApplyIssue> issues) =>
-        issues.Count == 0 ? "" : string.Join("；", issues.Select(i => i.Code + ": " + i.Message));
 }
 
 /// <summary>UTF-8 文本业务消息。</summary>
 public sealed record TextMessage(string Text);
 
-/// <summary>把帧载荷按 UTF-8 解码成 <see cref="TextMessage"/>，供双通道收发共用。</summary>
+/// <summary>把帧载荷按 UTF-8 解码成 <see cref="TextMessage"/>。</summary>
 public sealed class TextCodec : IPayloadCodec
 {
     public TextCodec(PayloadCodecContext ctx) => _ = ctx;
@@ -156,18 +158,18 @@ public sealed class TextCodec : IPayloadCodec
     }
 }
 
-/// <summary>2 字节大端长度前缀帧，无握手与心跳，保持示例聚焦在通道组合上。</summary>
+/// <summary>2 字节大端长度前缀帧，无握手与心跳，保持示例聚焦在 Session 组合上。</summary>
 public sealed class LineKind : IDeviceKind
 {
     private readonly int _maxFrameSize;
 
     public LineKind(in ProtocolContext context) => _maxFrameSize = context.Limits.MaxFrameSize;
 
-    public ISessionProtocol CreateProtocol(in ProtocolContext context) => new LineProtocol(_maxFrameSize);
+    public IProtocolStack CreateProtocol(in ProtocolContext context) => new LineProtocol(_maxFrameSize);
 }
 
 /// <summary>一条连接的协议栈：按连接新建。</summary>
-public sealed class LineProtocol : ISessionProtocol
+public sealed class LineProtocol : IProtocolStack
 {
     private readonly LengthPrefixFrameEncoder _encoder = new(2, bigEndian: true, lengthIncludesHeader: false);
 
@@ -196,12 +198,15 @@ public sealed class DualLinkDevice : IAsyncDisposable
     private Task? _acceptLoop;
     private TcpClient? _reportClient;
     private int _commands;
+    private string? _reply;
 
     public DualLinkDevice() => _commandListener = new TcpListener(IPAddress.Loopback, 0);
 
     public int CommandPort { get; private set; }
 
     public int ReceivedCommands => Volatile.Read(ref _commands);
+
+    public string? ReceivedReply => _reply;
 
     public void Start()
     {
@@ -243,7 +248,7 @@ public sealed class DualLinkDevice : IAsyncDisposable
         }
     }
 
-    /// <summary>作为客户端连入驱动的上报端口并发送一条上报。</summary>
+    /// <summary>作为客户端连入 Session 的上报通道并发送一条上报，然后等待应答。</summary>
     public async Task ReportAsync(int listenPort, string content, CancellationToken ct)
     {
         _reportClient = new TcpClient();
@@ -261,7 +266,6 @@ public sealed class DualLinkDevice : IAsyncDisposable
         await stream.FlushAsync(ct).ConfigureAwait(false);
         Console.WriteLine($"  [设备] 已上报：{content}");
 
-        // 等驱动回写 ack。
         var header = new byte[2];
         if (await ReadExactAsync(stream, header).ConfigureAwait(false))
         {
@@ -269,7 +273,8 @@ public sealed class DualLinkDevice : IAsyncDisposable
             var reply = new byte[length];
             if (await ReadExactAsync(stream, reply).ConfigureAwait(false))
             {
-                Console.WriteLine($"  [设备] 收到应答：{Encoding.UTF8.GetString(reply)}");
+                _reply = Encoding.UTF8.GetString(reply);
+                Console.WriteLine($"  [设备] 收到应答：{_reply}");
             }
         }
     }

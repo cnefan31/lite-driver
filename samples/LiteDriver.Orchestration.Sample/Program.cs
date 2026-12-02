@@ -143,11 +143,11 @@ public sealed class LengthPrefixKind : IDeviceKind
 
     public LengthPrefixKind(in ProtocolContext context) => _maxFrameSize = context.Limits.MaxFrameSize;
 
-    public ISessionProtocol CreateProtocol(in ProtocolContext context) => new LengthPrefixProtocol(_maxFrameSize);
+    public IProtocolStack CreateProtocol(in ProtocolContext context) => new LengthPrefixProtocol(_maxFrameSize);
 }
 
 /// <summary>长度前缀协议栈。</summary>
-public sealed class LengthPrefixProtocol : ISessionProtocol
+public sealed class LengthPrefixProtocol : IProtocolStack
 {
     private readonly LengthPrefixFrameEncoder _encoder = new(2, bigEndian: true, lengthIncludesHeader: false);
 
@@ -172,12 +172,12 @@ public sealed class LineKind : IDeviceKind
 
     public LineKind(in ProtocolContext context) => _maxFrameSize = context.Limits.MaxFrameSize;
 
-    public ISessionProtocol CreateProtocol(in ProtocolContext context) =>
+    public IProtocolStack CreateProtocol(in ProtocolContext context) =>
         new LineProtocol(_maxFrameSize, context.Direction);
 }
 
 /// <summary>行协议栈。</summary>
-public sealed class LineProtocol : ISessionProtocol
+public sealed class LineProtocol : IProtocolStack
 {
     private readonly TerminatorFrameEncoder _encoder = new("\n"u8);
     private readonly TerminatorFrameDecoder _decoder;
@@ -186,7 +186,7 @@ public sealed class LineProtocol : ISessionProtocol
     public LineProtocol(int maxFrameSize, ConnectionDirection direction)
     {
         _decoder = new TerminatorFrameDecoder("\n"u8, includeTerminator: false, maxFrameSize);
-        _handshake = direction == ConnectionDirection.Outbound ? new LineHandshake() : null;
+        _handshake = direction == ConnectionDirection.Client ? new LineHandshake() : null;
     }
 
     public IFrameDecoder Decoder => _decoder;
@@ -238,11 +238,11 @@ public sealed class FixedKind : IDeviceKind
 
     public FixedKind(in ProtocolContext context) => _maxFrameSize = context.Limits.MaxFrameSize;
 
-    public ISessionProtocol CreateProtocol(in ProtocolContext context) => new FixedProtocol(_maxFrameSize);
+    public IProtocolStack CreateProtocol(in ProtocolContext context) => new FixedProtocol(_maxFrameSize);
 }
 
 /// <summary>固定长度协议栈。</summary>
-public sealed class FixedProtocol : ISessionProtocol
+public sealed class FixedProtocol : IProtocolStack
 {
     private const int FrameLength = 16;
 

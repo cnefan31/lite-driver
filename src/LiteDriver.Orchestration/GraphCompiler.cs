@@ -5,7 +5,7 @@ using global::LiteDriver.Configuration;
 namespace LiteDriver.Orchestration;
 
 /// <summary>
-/// 把编排图编译成 <see cref="DriverConfig"/> 与链路拓扑。
+/// 把编排图编译成一组 <see cref="SessionDescriptor"/> 与链路拓扑。
 /// <para>
 /// 编译是纯函数、不碰网络，因此能在应用前一次性报出全部问题并定位到节点/连线。
 /// 连接合法性完全由<b>端口类型</b>决定，不在编译器里硬编码节点种类判断。
@@ -241,7 +241,7 @@ public static class GraphCompiler
             return new CompileResult(false, null, issues, [], []);
         }
 
-        // ---- 4) 生成 DriverConfig 与拓扑 ----
+        // ---- 4) 生成 Session 描述与拓扑 ----
         return BuildConfig(graph, types, knownKinds, effectiveEdges, issues);
     }
 
@@ -377,11 +377,11 @@ public static class GraphCompiler
         IReadOnlyList<GraphEdge> edges,
         List<CompileIssue> issues)
     {
-        var devices = new List<DeviceDescriptor>();
-        var listeners = new List<ListenerDescriptor>();
+        // 每个 client / server 节点编译成一个独立的 Session（对应一台设备）。
+        // 编排层不再产出「设备数组 + 监听数组」，因为 Session 自己持有它的通道。
+        var sessions = new List<SessionDescriptor>();
         var topology = new List<FlowLink>();
-        var usedDeviceIds = new HashSet<string>(StringComparer.Ordinal);
-        var usedListenerIds = new HashSet<string>(StringComparer.Ordinal);
+        var usedSessionIds = new HashSet<string>(StringComparer.Ordinal);
 
         // 编解码器/处理器/变换/出口节点在链路上传递，仅用于生成拓扑描述。
         foreach (var node in graph.Nodes)
@@ -399,12 +399,12 @@ public static class GraphCompiler
 
                     var codecId = node.Get("codecId").Trim();
 
-                    var deviceId = string.IsNullOrWhiteSpace(node.Get("deviceId"))
+                    var sessionId = string.IsNullOrWhiteSpace(node.Get("deviceId"))
                         ? node.Id
                         : node.Get("deviceId").Trim();
-                    if (!usedDeviceIds.Add(deviceId))
+                    if (!usedSessionIds.Add(sessionId))
                     {
-                        issues.Add(new CompileIssue("device_id_duplicate", $"设备标识 '{deviceId}' 重复", node.Id));
+                        issues.Add(new CompileIssue("session_id_duplicate", $"会话标识 '{sessionId}' 重复", node.Id));
                         break;
                     }
 
@@ -420,21 +420,29 @@ public static class GraphCompiler
                         endpoints.Add(new EndpointDescriptor { Host = host, Port = port, EndpointId = $"ep{i}" });
                     }
 
-                    // 客户端自带的下游 codecId（若 codec 节点挂在它下游，由引擎关联）
-                    devices.Add(new DeviceDescriptor
+                    // 客户端节点 = 单通道 Session，通道方向为 Client。
+                    sessions.Add(new SessionDescriptor
                     {
-                        DeviceId = deviceId,
+                        SessionId = sessionId,
                         KindId = kindId,
-                        Endpoints = [.. endpoints],
-                        Retry = new RetryOptions
-                        {
-                            InitialMs = Math.Clamp(node.GetInt("retryInitialMs", 500), 1, 600_000),
-                            MaxMs = Math.Clamp(node.GetInt("retryMaxMs", 30_000), 1, 3_600_000),
-                            ConnectTimeoutMs = Math.Clamp(node.GetInt("connectTimeoutMs", 3_000), 100, 600_000),
-                            Jitter = 0.2
-                        },
+                        CodecId = codecId.Length == 0 ? null : codecId,
                         Heartbeat = new HeartbeatOptions { Enabled = node.GetBool("heartbeatEnabled") },
-                        CodecId = codecId.Length == 0 ? null : codecId
+                        Channels =
+                        [
+                            new ChannelDescriptor
+                            {
+                                ChannelId = sessionId,
+                                Direction = ChannelDirection.Client,
+                                Endpoints = [.. endpoints],
+                                Retry = new RetryOptions
+                                {
+                                    InitialMs = Math.Clamp(node.GetInt("retryInitialMs", 500), 1, 600_000),
+                                    MaxMs = Math.Clamp(node.GetInt("retryMaxMs", 30_000), 1, 3_600_000),
+                                    ConnectTimeoutMs = Math.Clamp(node.GetInt("connectTimeoutMs", 3_000), 100, 600_000),
+                                    Jitter = 0.2
+                                }
+                            }
+                        ]
                     });
                     break;
                 }
@@ -449,51 +457,66 @@ public static class GraphCompiler
 
                     var codecId = node.Get("codecId").Trim();
 
-                    var listenerId = string.IsNullOrWhiteSpace(node.Get("listenerId"))
+                    var sessionId = string.IsNullOrWhiteSpace(node.Get("listenerId"))
                         ? node.Id
                         : node.Get("listenerId").Trim();
-                    if (!usedListenerIds.Add(listenerId))
+                    if (!usedSessionIds.Add(sessionId))
                     {
-                        issues.Add(new CompileIssue("listener_id_duplicate", $"监听标识 '{listenerId}' 重复", node.Id));
+                        issues.Add(new CompileIssue("session_id_duplicate", $"会话标识 '{sessionId}' 重复", node.Id));
                         break;
                     }
 
                     var host = node.Get("host").Trim();
-                    listeners.Add(new ListenerDescriptor
+
+                    // 服务端节点 = 单通道 Session，通道方向为 Server。
+                    sessions.Add(new SessionDescriptor
                     {
-                        ListenerId = listenerId,
+                        SessionId = sessionId,
                         KindId = kindId,
-                        Host = host.Length == 0 ? "0.0.0.0" : host,
-                        Port = Math.Clamp(node.GetInt("port", 0), 0, 65535),
-                        SessionMode = string.Equals(node.Get("sessionMode"), "multi", StringComparison.Ordinal)
-                            ? ListenerSessionMode.Multi
-                            : ListenerSessionMode.Replace,
-                        MaxSessions = Math.Clamp(node.GetInt("maxSessions", 64), 1, 1024),
+                        CodecId = codecId.Length == 0 ? null : codecId,
                         Heartbeat = new HeartbeatOptions { Enabled = node.GetBool("heartbeatEnabled") },
-                        CodecId = codecId.Length == 0 ? null : codecId
+                        Channels =
+                        [
+                            new ChannelDescriptor
+                            {
+                                ChannelId = sessionId,
+                                Direction = ChannelDirection.Server,
+                                Host = host.Length == 0 ? "0.0.0.0" : host,
+                                Port = Math.Clamp(node.GetInt("port", 0), 0, 65535),
+                                AcceptMode = string.Equals(node.Get("sessionMode"), "multi", StringComparison.Ordinal)
+                                    ? ListenerSessionMode.Multi
+                                    : ListenerSessionMode.Replace,
+                                MaxConnections = Math.Clamp(node.GetInt("maxSessions", 64), 1, 1024)
+                            }
+                        ]
                     });
                     break;
                 }
             }
         }
 
-        // 端口冲突（非 0 端口）
+        // 端口冲突（非 0 端口）：编排层仍做这一项静态检查，让用户在图里就发现问题，
+        // 而不是等到运行时 bind 失败。Session 本身不做跨会话仲裁。
         var ports = new Dictionary<string, string>(StringComparer.Ordinal);
-        foreach (var l in listeners)
+        foreach (var session in sessions)
         {
-            if (l.Port == 0)
+            foreach (var channel in session.Channels)
             {
-                continue;
-            }
+                if (channel.Direction != ChannelDirection.Server || channel.Port == 0)
+                {
+                    continue;
+                }
 
-            var key = l.Host + ":" + l.Port.ToString(CultureInfo.InvariantCulture);
-            if (ports.TryGetValue(key, out var owner))
-            {
-                issues.Add(new CompileIssue("listener_port_conflict", $"监听地址 {key} 与 '{owner}' 冲突", l.ListenerId));
-            }
-            else
-            {
-                ports[key] = l.ListenerId;
+                var key = channel.Host + ":" + channel.Port.ToString(CultureInfo.InvariantCulture);
+                if (ports.TryGetValue(key, out var owner))
+                {
+                    issues.Add(new CompileIssue(
+                        "channel_port_conflict", $"监听地址 {key} 与 '{owner}' 冲突", session.SessionId));
+                }
+                else
+                {
+                    ports[key] = session.SessionId;
+                }
             }
         }
 
@@ -544,8 +567,7 @@ public static class GraphCompiler
             return new CompileResult(false, null, issues, [], []);
         }
 
-        var config = new DriverConfig { Devices = [.. devices], Listeners = [.. listeners] };
-        return new CompileResult(true, config, issues, topology, graph.Edges.Select(e => e.Id).ToArray());
+        return new CompileResult(true, [.. sessions], issues, topology, graph.Edges.Select(e => e.Id).ToArray());
     }
 
     /// <summary>解析 <c>host:port</c>，支持 <c>[::1]:502</c>。</summary>

@@ -87,7 +87,7 @@ public sealed class GraphEdge
 }
 
 /// <summary>
-/// 编排图。它是唯一事实来源：后端据此编译出 <c>DriverConfig</c> 与链路拓扑。
+/// 编排图。它是唯一事实来源：后端据此编译出多个 <c>SessionDescriptor</c> 与链路拓扑。
 /// </summary>
 public sealed class OrchestrationGraph
 {
@@ -258,10 +258,10 @@ public static class GraphMigration
     };
 }
 
-/// <summary>编译结果。</summary>
+/// <summary>编译结果：每个 client / server 节点对应一个 Session。</summary>
 public sealed record CompileResult(
     bool Ok,
-    global::LiteDriver.Configuration.DriverConfig? Config,
+    IReadOnlyList<global::LiteDriver.Configuration.SessionDescriptor>? Sessions,
     IReadOnlyList<CompileIssue> Issues,
     IReadOnlyList<FlowLink> Topology,
     IReadOnlyList<string> EdgeIds);

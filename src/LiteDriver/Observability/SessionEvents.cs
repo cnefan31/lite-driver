@@ -1,18 +1,18 @@
 namespace LiteDriver.Observability;
 
-/// <summary>驱动事件类别。</summary>
-public enum DriverEventKind
+/// <summary>Session 事件类别。</summary>
+public enum SessionEventKind
 {
-    DriverStarted,
-    DriverStopped,
-    ConfigApplied,
-    ConfigRolledBack,
-    DeviceAdded,
-    DeviceUpdated,
-    DeviceRemoved,
-    ListenerAdded,
-    ListenerUpdated,
-    ListenerRemoved,
+    /// <summary>Session 已启动，全部通道开始工作。</summary>
+    SessionStarted,
+
+    /// <summary>Session 已停止。</summary>
+    SessionStopped,
+
+    /// <summary>启动失败（例如端口被占用）。</summary>
+    SessionStopFailed,
+
+    /// <summary>通道状态变化。</summary>
     StateChanged,
     Resolving,
     Connecting,
@@ -29,11 +29,17 @@ public enum DriverEventKind
     UnknownFrame,
     PendingAbandoned,
     SendBackpressure,
-    SessionAccepted,
-    SessionRejected,
-    SessionClosed,
-    /// <summary>单活动连接模式下，旧会话被新连接替换。</summary>
-    SessionReplaced,
+    /// <summary>服务端通道接受了一条对端连接。</summary>
+    ConnectionAccepted,
+
+    /// <summary>服务端通道拒绝了一条对端连接。</summary>
+    ConnectionRejected,
+
+    /// <summary>一条连接已关闭。</summary>
+    ConnectionClosed,
+
+    /// <summary>单连接模式下，旧连接被新连接替换。</summary>
+    ConnectionReplaced,
     RetryScheduled,
     Faulted,
     CleanupTimeout,
@@ -43,15 +49,17 @@ public enum DriverEventKind
 /// <summary>
 /// 一条结构化事件。字段固定、无装箱、无反射，便于 NativeAOT 与高频路径。
 /// </summary>
-public readonly struct DriverEvent
+public readonly struct SessionEvent
 {
-    public DriverEventKind Kind { get; init; }
+    public SessionEventKind Kind { get; init; }
 
     public ConnectionDirection Direction { get; init; }
 
-    public string? DeviceId { get; init; }
+    /// <summary>所属 Session 标识。</summary>
+    public string? SessionId { get; init; }
 
-    public string? ListenerId { get; init; }
+    /// <summary>所属通道标识。</summary>
+    public string? ChannelId { get; init; }
 
     public ConnectionId ConnectionId { get; init; }
 
@@ -71,7 +79,7 @@ public readonly struct DriverEvent
 
     public override string ToString()
     {
-        var target = DeviceId ?? ListenerId ?? "-";
+        var target = ChannelId is null ? SessionId ?? "-" : SessionId + "/" + ChannelId;
         return Detail is null
             ? $"{Kind} {Direction} {target} conn={ConnectionId} gen={Generation} epoch={Epoch} endpoint={Endpoint} v={Value}"
             : $"{Kind} {Direction} {target} conn={ConnectionId} gen={Generation} epoch={Epoch} endpoint={Endpoint} v={Value} detail={Detail}";
@@ -79,41 +87,41 @@ public readonly struct DriverEvent
 }
 
 /// <summary>
-/// 驱动唯一观测出口。实现方抛出异常不会影响驱动运行，但会被记录为 <see cref="DriverEventKind.ObserverFault"/>。
+/// 驱动唯一观测出口。实现方抛出异常不会影响驱动运行，但会被记录为 <see cref="SessionEventKind.ObserverFault"/>。
 /// </summary>
-public interface IDriverObserver
+public interface ISessionObserver
 {
-    void OnEvent(in DriverEvent e);
+    void OnEvent(in SessionEvent e);
 }
 
 /// <summary>默认观察者：什么也不做，零分配。</summary>
-public sealed class NullDriverObserver : IDriverObserver
+public sealed class NullSessionObserver : ISessionObserver
 {
-    public static NullDriverObserver Instance { get; } = new();
+    public static NullSessionObserver Instance { get; } = new();
 
-    public void OnEvent(in DriverEvent e)
+    public void OnEvent(in SessionEvent e)
     {
     }
 }
 
 /// <summary>把事件写入 <see cref="Action{T}"/> 的观察者，便于示例与测试。</summary>
-public sealed class DelegateDriverObserver : IDriverObserver
+public sealed class DelegateSessionObserver : ISessionObserver
 {
-    private readonly Action<DriverEvent> _sink;
+    private readonly Action<SessionEvent> _sink;
 
-    public DelegateDriverObserver(Action<DriverEvent> sink) => _sink = sink ?? throw new ArgumentNullException(nameof(sink));
+    public DelegateSessionObserver(Action<SessionEvent> sink) => _sink = sink ?? throw new ArgumentNullException(nameof(sink));
 
-    public void OnEvent(in DriverEvent e) => _sink(e);
+    public void OnEvent(in SessionEvent e) => _sink(e);
 }
 
 /// <summary>事件计数器与最近事件快照，供示例与诊断端点读取。</summary>
-public sealed class DriverMetrics : IDriverObserver
+public sealed class SessionMetrics : ISessionObserver
 {
-    private readonly long[] _counters = new long[(int)DriverEventKind.ObserverFault + 1];
+    private readonly long[] _counters = new long[(int)SessionEventKind.ObserverFault + 1];
     private long _totalEvents;
     private long _lastTimestamp;
 
-    public void OnEvent(in DriverEvent e)
+    public void OnEvent(in SessionEvent e)
     {
         var index = (int)e.Kind;
         if ((uint)index < (uint)_counters.Length)
@@ -129,7 +137,7 @@ public sealed class DriverMetrics : IDriverObserver
 
     public long LastTimestampTicks => Interlocked.Read(ref _lastTimestamp);
 
-    public long CountOf(DriverEventKind kind)
+    public long CountOf(SessionEventKind kind)
     {
         var index = (int)kind;
         return (uint)index < (uint)_counters.Length ? Interlocked.Read(ref _counters[index]) : 0;
@@ -143,7 +151,7 @@ public sealed class DriverMetrics : IDriverObserver
             var value = Interlocked.Read(ref _counters[i]);
             if (value != 0)
             {
-                result[((DriverEventKind)i).ToString()] = value;
+                result[((SessionEventKind)i).ToString()] = value;
             }
         }
 

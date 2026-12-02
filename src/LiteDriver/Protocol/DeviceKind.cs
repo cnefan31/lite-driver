@@ -1,10 +1,10 @@
 namespace LiteDriver.Protocol;
 
-/// <summary>设备种类。实现者在本端编译期静态可达，通过 <c>LiteDriverBuilder.RegisterKind</c> 注册。</summary>
+/// <summary>设备种类。实现者在本端编译期静态可达，通过 <c>SessionCatalog.RegisterKind</c> 注册。</summary>
 public interface IDeviceKind
 {
     /// <summary>为一条<b>新的物理连接</b>创建协议栈。每次建连都会调用一次，实现必须返回全新实例。</summary>
-    ISessionProtocol CreateProtocol(in ProtocolContext context);
+    IProtocolStack CreateProtocol(in ProtocolContext context);
 }
 
 /// <summary>创建协议栈时提供的上下文。</summary>
@@ -13,7 +13,7 @@ public readonly struct ProtocolContext
     internal ProtocolContext(
         string targetId,
         ConnectionDirection direction,
-        DriverLimits limits,
+        SessionLimits limits,
         System.Text.Json.JsonElement? kindSettings)
     {
         TargetId = targetId;
@@ -22,13 +22,13 @@ public readonly struct ProtocolContext
         KindSettings = kindSettings;
     }
 
-    /// <summary>出站时是 DeviceId，入站时是 ListenerId。</summary>
+    /// <summary>出站时是 SessionId，入站时是 ChannelId。</summary>
     public string TargetId { get; }
 
     public ConnectionDirection Direction { get; }
 
     /// <summary>已冻结的资源上限。</summary>
-    public DriverLimits Limits { get; }
+    public SessionLimits Limits { get; }
 
     /// <summary>该种类私有参数，已 <c>Clone()</c>，可安全长期持有。</summary>
     public System.Text.Json.JsonElement? KindSettings { get; }
@@ -37,7 +37,7 @@ public readonly struct ProtocolContext
 /// <summary>
 /// 一条物理连接的完整协议栈。所有成员都必须归属于该连接，不得跨连接共享有状态对象。
 /// </summary>
-public interface ISessionProtocol
+public interface IProtocolStack
 {
     /// <summary>分包器，必须每条连接新建。</summary>
     IFrameDecoder Decoder { get; }

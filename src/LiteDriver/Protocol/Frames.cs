@@ -29,7 +29,7 @@ public enum FrameDecodeResult
 /// <summary>帧编码器。可无状态、可跨连接共享，但本库仍按连接创建以保留扩展空间。</summary>
 public interface IFrameEncoder
 {
-    /// <summary>把一帧载荷写成完整可发送帧。写入量不得超过 <see cref="DriverLimits.MaxFrameSize"/>。</summary>
+    /// <summary>把一帧载荷写成完整可发送帧。写入量不得超过 <see cref="SessionLimits.MaxFrameSize"/>。</summary>
     void Encode(ReadOnlySpan<byte> payload, IBufferWriter<byte> writer);
 }
 

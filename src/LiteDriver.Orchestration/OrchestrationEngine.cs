@@ -26,8 +26,11 @@ public sealed record ProtocolRegistration(
     KindSettingsValidator? Validator);
 
 /// <summary>
-/// 编排引擎：持有唯一 <see cref="LiteDriver"/> 实例，负责把编排图热应用上去。
-/// <b>应用时不销毁驱动</b>，只调用 <c>ApplyAsync</c>，因此后端服务无需重启。
+/// 编排引擎：为编排图里每个设备节点维护一个独立的 <see cref="Session"/>。
+/// <para>
+/// 应用时只重建配置发生变化的 Session，未变化的原样保留，因此后端服务无需重启。
+/// Session 之间互相独立：一个设备掉线不影响其它设备。
+/// </para>
 /// </summary>
 public sealed class OrchestrationEngine : IAsyncDisposable, INodeTypeCatalogView
 {
@@ -41,7 +44,10 @@ public sealed class OrchestrationEngine : IAsyncDisposable, INodeTypeCatalogView
     private readonly List<ComponentRegistration> _transforms;
     private readonly List<ComponentRegistration> _handlers;
     private readonly List<ComponentRegistration> _sinks;
-    private LiteDriver? _driver;
+    private readonly Dictionary<string, Session> _sessions = new(StringComparer.Ordinal);
+
+    /// <summary>每个 Session 已生效的描述签名；签名变化才重建，未变化则保留。</summary>
+    private readonly Dictionary<string, string> _sessionSignatures = new(StringComparer.Ordinal);
     private OrchestrationGraph _graph = new();
     private long _revision;
     private string? _lastError;
@@ -115,21 +121,87 @@ public sealed class OrchestrationEngine : IAsyncDisposable, INodeTypeCatalogView
         try
         {
             var compiled = GraphCompiler.Compile(graph, [.. _protocolMap.Keys]);
-            if (!compiled.Ok || compiled.Config is null)
+            if (!compiled.Ok || compiled.Sessions is null)
             {
                 _lastError = "编排图校验未通过";
                 return new ApplyReport(false, _revision, _lastError, compiled.Issues, 0, 0, 0, 0);
             }
 
-            _driver ??= BuildDriver();
-            var wasRunning = _running;
+            var desired = compiled.Sessions!;
+            var added = 0;
+            var updated = 0;
+            var removed = 0;
+            var unchanged = 0;
 
-            ApplyResult result;
+            var desiredIds = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var descriptor in desired)
+            {
+                desiredIds.Add(descriptor.SessionId);
+            }
+
             try
             {
-                result = wasRunning
-                    ? await _driver.ApplyAsync(compiled.Config, ct).ConfigureAwait(false)
-                    : await _driver.StartAsync(compiled.Config, ct).ConfigureAwait(false);
+                // 先停掉图里已不存在的 Session。
+                foreach (var (id, session) in _sessions.ToArray())
+                {
+                    if (desiredIds.Contains(id))
+                    {
+                        continue;
+                    }
+
+                    await session.DisposeAsync().ConfigureAwait(false);
+                    _sessions.Remove(id);
+                    _sessionSignatures.Remove(id);
+                    removed++;
+                }
+
+                foreach (var descriptor in desired)
+                {
+                    var signature = SignatureOf(descriptor);
+                    var hadExisting = _sessions.ContainsKey(descriptor.SessionId);
+                    if (_sessions.TryGetValue(descriptor.SessionId, out var existing))
+                    {
+                        if (_sessionSignatures.TryGetValue(descriptor.SessionId, out var applied) &&
+                            string.Equals(applied, signature, StringComparison.Ordinal))
+                        {
+                            // 描述完全未变才保留原 Session，避免无谓断链。
+                            unchanged++;
+                            continue;
+                        }
+
+                        // 描述变了（例如端点端口被回写、协议或编解码器改动）：
+                        // 必须按新描述重建，否则旧连接会一直指向旧端点，表现为"永远不就绪"。
+                        await existing.DisposeAsync().ConfigureAwait(false);
+                        _sessions.Remove(descriptor.SessionId);
+                        _sessionSignatures.Remove(descriptor.SessionId);
+                    }
+
+                    var isNew = !hadExisting;
+                    var session = BuildSession(descriptor);
+                    var result = await session.StartAsync(descriptor, ct).ConfigureAwait(false);
+                    if (!result.Succeeded)
+                    {
+                        await session.DisposeAsync().ConfigureAwait(false);
+                        _lastError = "Session 拒绝了该配置";
+                        var issues = result.Issues
+                            .Select(i => new CompileIssue(i.Code, i.Message, i.Target))
+                            .ToList();
+                        return new ApplyReport(false, _revision, _lastError, issues, 0, 0, 0, 0);
+                    }
+
+                    _sessions[descriptor.SessionId] = session;
+                    _sessionSignatures[descriptor.SessionId] = signature;
+
+                    // 计数口径：新建还是按新描述重建。
+                    if (isNew)
+                    {
+                        added++;
+                    }
+                    else
+                    {
+                        updated++;
+                    }
+                }
             }
             catch (Exception ex)
             {
@@ -139,23 +211,14 @@ public sealed class OrchestrationEngine : IAsyncDisposable, INodeTypeCatalogView
                     [new CompileIssue("apply_failed", ex.Message, null)], 0, 0, 0, 0);
             }
 
-            if (!result.Succeeded)
-            {
-                _lastError = "驱动拒绝了该配置";
-                var issues = result.Issues
-                    .Select(i => new CompileIssue(i.Code, i.Message, i.Target))
-                    .ToList();
-                return new ApplyReport(false, _revision, _lastError, issues, 0, 0, 0, 0);
-            }
-
             _running = true;
             _revision++;
             _lastError = null;
             graph.Revision = _revision;
 
             // 把系统分配的临时端口回写进图。否则 Port=0 的监听节点每次应用都会被判定为
-            // 「端口变化」而重建 listener，实际端口随之漂移，客户端也会被连带重建。
-            WriteBackBoundPorts(graph, _driver);
+            // 「端口变化」而重建，实际端口随之漂移。
+            WriteBackBoundPorts(graph);
 
             var snapshot = graph.Clone();
 
@@ -165,8 +228,7 @@ public sealed class OrchestrationEngine : IAsyncDisposable, INodeTypeCatalogView
             }
 
             return new ApplyReport(
-                true, _revision, "已应用", [],
-                result.Added, result.Updated, result.Removed, result.Unchanged);
+                true, _revision, "已应用", [], added, updated, removed, unchanged);
         }
         finally
         {
@@ -175,14 +237,8 @@ public sealed class OrchestrationEngine : IAsyncDisposable, INodeTypeCatalogView
     }
 
     /// <summary>把监听节点的实际端口回写进图，稳定 Port=0 场景下的端口。</summary>
-    private static void WriteBackBoundPorts(OrchestrationGraph graph, LiteDriver driver)
+    private void WriteBackBoundPorts(OrchestrationGraph graph)
     {
-        var ports = driver.GetListenerPorts();
-        if (ports.Count == 0)
-        {
-            return;
-        }
-
         foreach (var node in graph.Nodes)
         {
             if (node.NodeType != "server")
@@ -190,8 +246,14 @@ public sealed class OrchestrationEngine : IAsyncDisposable, INodeTypeCatalogView
                 continue;
             }
 
-            var listenerId = string.IsNullOrWhiteSpace(node.Get("listenerId")) ? node.Id : node.Get("listenerId");
-            if (ports.TryGetValue(listenerId, out var actual) && actual > 0)
+            var sessionId = string.IsNullOrWhiteSpace(node.Get("listenerId")) ? node.Id : node.Get("listenerId");
+            if (!_sessions.TryGetValue(sessionId, out var session))
+            {
+                continue;
+            }
+
+            var actual = session.GetBoundPort(sessionId);
+            if (actual > 0)
             {
                 node.Settings["port"] = actual.ToString(System.Globalization.CultureInfo.InvariantCulture);
             }
@@ -202,10 +264,51 @@ public sealed class OrchestrationEngine : IAsyncDisposable, INodeTypeCatalogView
     public CompileResult Validate(OrchestrationGraph graph) =>
         GraphCompiler.Compile(graph, [.. _protocolMap.Keys], _nodeTypes, this);
 
-    private LiteDriver BuildDriver()
+    /// <summary>
+    /// 算出一个 Session 描述的稳定签名：协议、编解码器与全部通道参数都参与，
+    /// 任一变化即视为需要重建。
+    /// </summary>
+    private static string SignatureOf(SessionDescriptor d)
     {
+        var sb = new System.Text.StringBuilder(128);
+        sb.Append(d.SessionId).Append('|').Append(d.KindId).Append('|').Append(d.CodecId ?? "");
+        sb.Append('|').Append(d.DefaultWriteChannelId ?? "");
+        sb.Append('|').Append(d.Heartbeat.Enabled).Append(',').Append(d.Heartbeat.IntervalMs)
+          .Append(',').Append(d.Heartbeat.Misses).Append(',').Append(d.Heartbeat.SilentMs)
+          .Append(',').Append(d.Heartbeat.ResponseTimeoutMs);
+        sb.Append('|').Append(d.Handshake.TimeoutMs);
+
+        foreach (var c in d.Channels)
+        {
+            sb.Append(';').Append(c.ChannelId).Append(':').Append(c.Direction);
+            if (c.Direction == ChannelDirection.Client)
+            {
+                foreach (var e in c.Endpoints)
+                {
+                    sb.Append('@').Append(e.Host).Append(':').Append(e.Port).Append(':').Append(e.SettleMs);
+                }
+
+                sb.Append('!').Append(c.Retry.InitialMs).Append(',').Append(c.Retry.MaxMs)
+                  .Append(',').Append(c.Retry.Jitter).Append(',').Append(c.Retry.ConnectTimeoutMs);
+            }
+            else
+            {
+                sb.Append('@').Append(c.Host).Append(':').Append(c.Port)
+                  .Append(':').Append(c.Backlog).Append(':').Append(c.AcceptMode)
+                  .Append(':').Append(c.MaxConnections);
+            }
+        }
+
+        return sb.ToString();
+    }
+
+    /// <summary>为一个设备节点构建独立 Session。注册表在 Build 时冻结。</summary>
+    private Session BuildSession(SessionDescriptor descriptor)
+    {
+        _ = descriptor;
+
         // 注册表在 Build 时冻结；所有协议必须在编译期静态可达。
-        var builder = new LiteDriverBuilder();
+        var builder = new SessionCatalog();
         foreach (var protocol in _protocols)
         {
             var factory = protocol.Factory;
@@ -296,11 +399,11 @@ public sealed class OrchestrationEngine : IAsyncDisposable, INodeTypeCatalogView
 
             if (target.NodeType == "sink")
             {
-                RecordEvent(new DriverEvent
+                RecordEvent(new SessionEvent
                 {
-                    Kind = DriverEventKind.SessionClosed,
-                    Direction = ConnectionDirection.Inbound,
-                    DeviceId = target.Get("sinkId"),
+                    Kind = SessionEventKind.ConnectionClosed,
+                    Direction = ConnectionDirection.Server,
+                    SessionId = target.Get("sinkId"),
                     Detail = $"sink:{outputPort}",
                     TimestampTicks = DateTime.UtcNow.Ticks
                 });
@@ -453,7 +556,7 @@ public sealed class OrchestrationEngine : IAsyncDisposable, INodeTypeCatalogView
                 try
                 {
                     var codec = reg.Factory(PayloadCodecContext.CreateForStandalone(
-                        codecId, downstream.Id, ConnectionDirection.Outbound));
+                        codecId, downstream.Id, ConnectionDirection.Client));
                     if (codec is ITextPayloadCodec textCodec)
                     {
                         return textCodec.FromText(text);
@@ -497,8 +600,7 @@ public sealed class OrchestrationEngine : IAsyncDisposable, INodeTypeCatalogView
                 SendStatus.InvalidNode, nodeId, $"节点 '{nodeId}' 不存在或不是设备节点");
         }
 
-        var driver = _driver;
-        if (driver is null || !_running)
+        if (!_running)
         {
             return NodeSendResult.Fail(SendStatus.NotReady, nodeId, "编排引擎尚未运行");
         }
@@ -525,7 +627,7 @@ public sealed class OrchestrationEngine : IAsyncDisposable, INodeTypeCatalogView
             var codec = registration.Factory(PayloadCodecContext.CreateForStandalone(
                 codecId,
                 nodeId,
-                node.NodeType == "client" ? ConnectionDirection.Outbound : ConnectionDirection.Inbound));
+                node.NodeType == "client" ? ConnectionDirection.Client : ConnectionDirection.Server));
 
             // 处理结果消息（HandlerResult）携带文本；若 codec 只认自己的消息类型，
             // 用 ITextPayloadCodec 把文本包装成该 codec 期望的类型再编码。
@@ -547,43 +649,39 @@ public sealed class OrchestrationEngine : IAsyncDisposable, INodeTypeCatalogView
 
         try
         {
+            var sessionId = node.NodeType == "client"
+                ? (string.IsNullOrWhiteSpace(node.Get("deviceId")) ? node.Id : node.Get("deviceId"))
+                : (string.IsNullOrWhiteSpace(node.Get("listenerId")) ? node.Id : node.Get("listenerId"));
+
+            if (!_sessions.TryGetValue(sessionId, out var target))
+            {
+                return NodeSendResult.Fail(SendStatus.NotReady, nodeId, $"会话 '{sessionId}' 尚未启动");
+            }
+
             if (node.NodeType == "client")
             {
-                var deviceId = string.IsNullOrWhiteSpace(node.Get("deviceId")) ? node.Id : node.Get("deviceId");
-                if (!driver.TryGetDevice(deviceId, out var handle) || handle.State != LinkState.Ready)
+                if (target.GetChannelState(sessionId) != LinkState.Ready)
                 {
                     return NodeSendResult.Fail(SendStatus.NotReady, nodeId, "客户端链路未就绪");
                 }
 
-                await handle.SendFrameAsync(payload, ct).ConfigureAwait(false);
-                return NodeSendResult.Sent(nodeId, payload.Length, 1);
+                var sentResult = await target.SendFrameAsync(sessionId, payload, ct).ConfigureAwait(false);
+                return sentResult.Written
+                    ? NodeSendResult.Sent(nodeId, payload.Length, 1)
+                    : NodeSendResult.Fail(SendStatus.WriteFailed, nodeId, sentResult.ErrorCode ?? "write-failed");
             }
 
-            // server：广播给该监听端点的全部入站会话
-            var listenerId = string.IsNullOrWhiteSpace(node.Get("listenerId")) ? node.Id : node.Get("listenerId");
-            var sessions = driver.GetInboundSessions(listenerId);
-            if (sessions.Count == 0)
+            // server：广播给该 Session 该通道的全部活动连接
+            var count = target.GetConnectionCount(sessionId);
+            if (count == 0)
             {
-                return NodeSendResult.Fail(SendStatus.NotReady, nodeId, "该监听端点当前没有入站会话");
+                return NodeSendResult.Fail(SendStatus.NotReady, nodeId, "该通道当前没有活动连接");
             }
 
-            var sent = 0;
-            foreach (var session in sessions)
-            {
-                try
-                {
-                    await session.SendFrameAsync(payload, ct).ConfigureAwait(false);
-                    sent++;
-                }
-                catch (Exception)
-                {
-                    // 单个会话失败不影响其它会话；计数只统计成功的。
-                }
-            }
-
-            return sent > 0
-                ? NodeSendResult.Sent(nodeId, payload.Length, sent)
-                : NodeSendResult.Fail(SendStatus.WriteFailed, nodeId, "全部入站会话写入失败");
+            var written = await target.SendFrameAsync(sessionId, payload, ct).ConfigureAwait(false);
+            return written.Written
+                ? NodeSendResult.Sent(nodeId, payload.Length, 1)
+                : NodeSendResult.Fail(SendStatus.WriteFailed, nodeId, written.ErrorCode ?? "write-failed");
         }
         catch (Exception ex)
         {
@@ -627,7 +725,7 @@ public sealed class OrchestrationEngine : IAsyncDisposable, INodeTypeCatalogView
             codec = registration.Factory(PayloadCodecContext.CreateForStandalone(
                 codecId,
                 nodeId,
-                node.NodeType == "client" ? ConnectionDirection.Outbound : ConnectionDirection.Inbound));
+                node.NodeType == "client" ? ConnectionDirection.Client : ConnectionDirection.Server));
         }
         catch (Exception ex)
         {
@@ -649,9 +747,8 @@ public sealed class OrchestrationEngine : IAsyncDisposable, INodeTypeCatalogView
     public OrchestrationStatus Status()
     {
         var graph = CurrentGraph;
-        var driver = _driver;
 
-        if (driver is null || !_running)
+        if (!_running || _sessions.Count == 0)
         {
             return new OrchestrationStatus(
                 false, _revision,
@@ -662,8 +759,7 @@ public sealed class OrchestrationEngine : IAsyncDisposable, INodeTypeCatalogView
 
         var nodes = new List<NodeStatus>(graph.Nodes.Count);
         var ready = 0;
-        var sessions = 0;
-        var ports = driver.GetListenerPorts();
+        var sessionCount = 0;
 
         foreach (var node in graph.Nodes)
         {
@@ -676,42 +772,50 @@ public sealed class OrchestrationEngine : IAsyncDisposable, INodeTypeCatalogView
 
             if (node.NodeType == "client")
             {
-                var deviceId = string.IsNullOrWhiteSpace(node.Get("deviceId")) ? node.Id : node.Get("deviceId");
-                if (driver.TryGetDevice(deviceId, out var handle))
+                var sessionId = string.IsNullOrWhiteSpace(node.Get("deviceId")) ? node.Id : node.Get("deviceId");
+                if (_sessions.TryGetValue(sessionId, out var client))
                 {
-                    var state = handle.State.ToString();
-                    if (handle.State == LinkState.Ready)
+                    var state = client.GetChannelState(sessionId);
+                    if (state == LinkState.Ready)
                     {
                         ready++;
                     }
 
-                    nodes.Add(new NodeStatus(node.Id, "client", state, handle.Epoch, 0, 0, deviceId));
+                    nodes.Add(new NodeStatus(
+                        node.Id, "client", state.ToString(), client.GetChannelEpoch(sessionId), 0, 0, sessionId));
                 }
                 else
                 {
-                    nodes.Add(new NodeStatus(node.Id, "client", "Absent", 0, 0, 0, deviceId));
+                    nodes.Add(new NodeStatus(node.Id, "client", "Absent", 0, 0, 0, sessionId));
                 }
 
                 continue;
             }
 
-            var listenerId = string.IsNullOrWhiteSpace(node.Get("listenerId")) ? node.Id : node.Get("listenerId");
-            var count = driver.GetListenerSessionCount(listenerId);
-            sessions += count;
-            ports.TryGetValue(listenerId, out var port);
-            nodes.Add(new NodeStatus(node.Id, "server", port > 0 ? "Listening" : "Absent", 0, count, port, listenerId));
+            var serverSessionId = string.IsNullOrWhiteSpace(node.Get("listenerId")) ? node.Id : node.Get("listenerId");
+            var count = 0;
+            var port = 0;
+            if (_sessions.TryGetValue(serverSessionId, out var server))
+            {
+                count = server.GetConnectionCount(serverSessionId);
+                port = server.GetBoundPort(serverSessionId);
+            }
+
+            sessionCount += count;
+            nodes.Add(new NodeStatus(
+                node.Id, "server", port > 0 ? "Listening" : "Absent", 0, count, port, serverSessionId));
         }
 
         return new OrchestrationStatus(
             true, _revision,
             graph.Nodes.Count(n => n.NodeType == "client"),
             graph.Nodes.Count(n => n.NodeType == "server"),
-            ready, sessions, nodes, [.. _events], _lastError);
+            ready, sessionCount, nodes, [.. _events], _lastError);
     }
 
-    internal void RecordEvent(in DriverEvent e)
+    internal void RecordEvent(in SessionEvent e)
     {
-        var target = e.DeviceId ?? e.ListenerId;
+        var target = e.SessionId ?? e.ChannelId;
         _events.Enqueue(new EventEntry(
             e.Kind.ToString(),
             e.Direction.ToString(),
@@ -746,23 +850,23 @@ public sealed class OrchestrationEngine : IAsyncDisposable, INodeTypeCatalogView
 
     public async ValueTask DisposeAsync()
     {
-        if (_driver is not null)
+        foreach (var session in _sessions.Values.ToArray())
         {
-            await _driver.DisposeAsync().ConfigureAwait(false);
-            _driver = null;
+            await session.DisposeAsync().ConfigureAwait(false);
         }
 
+        _sessions.Clear();
         _running = false;
         _gate.Dispose();
     }
 }
 
 /// <summary>圆环缓冲部分：让引擎同时充当节点类型校验所需的注册表视图。</summary>
-internal sealed class OrchestrationObserver : IDriverObserver
+internal sealed class OrchestrationObserver : ISessionObserver
 {
     private readonly OrchestrationEngine _engine;
 
     public OrchestrationObserver(OrchestrationEngine engine) => _engine = engine;
 
-    public void OnEvent(in DriverEvent e) => _engine.RecordEvent(e);
+    public void OnEvent(in SessionEvent e) => _engine.RecordEvent(e);
 }

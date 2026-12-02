@@ -46,7 +46,7 @@ public static partial class Program
         var result = GraphCompiler.Compile(
             graph, ["length-prefix"], GraphCompiler.DefaultNodeTypes(), new SmokeCatalogView());
         Expect(result.Ok, "编排图编译通过");
-        Expect(result.Config is not null, "编译产出 DriverConfig");
+        Expect(result.Sessions is not null, "编译产出 Session 列表");
 
         // 负例：未连协议必须报错并可定位到节点
         // 负例 1：设备缺协议 -> 节点配置非法
@@ -168,11 +168,11 @@ internal sealed class LengthKind : IDeviceKind
 
     public LengthKind(in ProtocolContext context) => _maxFrameSize = context.Limits.MaxFrameSize;
 
-    public ISessionProtocol CreateProtocol(in ProtocolContext context) => new LengthProtocol(_maxFrameSize);
+    public IProtocolStack CreateProtocol(in ProtocolContext context) => new LengthProtocol(_maxFrameSize);
 }
 
 /// <summary>smoke 用协议栈。</summary>
-internal sealed class LengthProtocol : ISessionProtocol
+internal sealed class LengthProtocol : IProtocolStack
 {
     private readonly LengthPrefixFrameEncoder _encoder = new(2, bigEndian: true, lengthIncludesHeader: false);
 

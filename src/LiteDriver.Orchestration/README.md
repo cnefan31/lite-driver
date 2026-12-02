@@ -250,10 +250,13 @@ var engine = new OrchestrationEngine(protocols, nodeTypes: nodeTypes);
 
 ## 编排模型
 
-图是唯一事实来源：`Protocol` / `Client` / `Server` 三类节点 + 边。编译器把它翻译成 `DriverConfig`：
+图是唯一事实来源：`Protocol` / `Client` / `Server` 三类节点 + 边。编译器把它翻译成一组 `SessionDescriptor`：
 
-- 一个 `Client` 节点 → 一个 `DeviceDescriptor`（端点、退避、心跳）
-- 一个 `Server` 节点 → 一个 `ListenerDescriptor`（监听地址、端口、会话上限）
+- 一个 `Client` 节点 → 一个单通道 `SessionDescriptor`，通道方向 `Client`（端点、退避）
+- 一个 `Server` 节点 → 一个单通道 `SessionDescriptor`，通道方向 `Server`（监听地址、端口、连接上限）
+
+引擎为每个设备节点维护一个独立 `Session`：应用时按描述签名比对，签名未变的保留，
+变化的按新描述重建，因此热应用不必重启后端服务。Session 之间互不影响。
 - 边 `Protocol → Client/Server` 决定该节点用哪套帧格式；**一个节点只能绑定一个协议**
 - 协议节点的 `Settings` 键值原样进入 `kindSettings`
 

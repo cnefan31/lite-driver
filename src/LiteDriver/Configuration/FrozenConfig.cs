@@ -8,29 +8,24 @@ internal delegate string? KindValidator(string kindId, ReadOnlyMemory<byte> sett
 /// <summary>按 codecId 校验编解码器的私有参数。返回 <c>null</c> 表示通过。</summary>
 internal delegate string? CodecValidator(string codecId, ReadOnlyMemory<byte> settings);
 
-/// <summary>冻结后的设备配置。所有集合只读，进入内核后不再变化。</summary>
-internal sealed record FrozenDevice(
-    string DeviceId,
-    string KindId,
+/// <summary>冻结后的通道配置。所有集合只读，进入运行期后不再变化。</summary>
+internal sealed record FrozenChannel(
+    string ChannelId,
+    ChannelDirection Direction,
     FrozenEndpoint[] Endpoints,
     FrozenRetry Retry,
-    FrozenHeartbeat Heartbeat,
-    FrozenHandshake Handshake,
-    JsonElement? KindSettings,
-    string? CodecId,
-    JsonElement? CodecSettings)
+    string Host,
+    int Port,
+    int Backlog,
+    ListenerSessionMode AcceptMode,
+    int MaxConnections)
 {
-    public string BindingKey { get; } = DeviceId + "\u0000" + KindId + "\u0000" +
-        string.Join("\u0001", Array.ConvertAll(Endpoints, static e => e.Host + ":" + e.Port));
+    public bool IsClient => Direction == ChannelDirection.Client;
 
-    /// <summary>无需重建 socket 的“软”参数是否等价：端点不变，仅超时/心跳/退避变化。</summary>
-    public bool SameTransport(FrozenDevice other) =>
-        KindId == other.KindId &&
-        Endpoints.Length == other.Endpoints.Length &&
-        BindingKey == other.BindingKey &&
-        string.Equals(KindSettingsText, other.KindSettingsText, StringComparison.Ordinal);
-
-    public string KindSettingsText { get; } = KindSettings?.GetRawText() ?? "";
+    /// <summary>Client 方向的传输等价键：端点与序号。用于判断能否复用已有连接。</summary>
+    public string EndpointKey { get; } = string.Join(
+        "\u0001",
+        Array.ConvertAll(Endpoints, static e => e.Host + ":" + e.Port + ":" + e.Settle.TotalMilliseconds));
 }
 
 internal sealed record FrozenEndpoint(string EndpointId, string Host, int Port, TimeSpan Settle);
@@ -50,333 +45,317 @@ internal sealed record FrozenHeartbeat(bool Enabled, TimeSpan Interval, int Miss
 
 internal sealed record FrozenHandshake(TimeSpan Timeout);
 
-/// <summary>冻结后的监听配置。</summary>
-internal sealed record FrozenListener(
-    string ListenerId,
-    string KindId,
-    string Host,
-    int Port,
-    int Backlog,
-    ListenerSessionMode SessionMode,
-    int MaxSessions,
-    FrozenHandshake Handshake,
-    FrozenHeartbeat Heartbeat,
-    JsonElement? KindSettings,
-    string? CodecId,
-    JsonElement? CodecSettings);
-
 /// <summary>
-/// 一次配置校验的全部结果。<see cref="Devices"/> 与 <see cref="Listeners"/> 只在 <see cref="Issues"/> 为空时可用。
+/// 一个 Session 的冻结快照：协议键、私有参数、通道列表与自有上限。
+/// Session 之间互不共享，也没有任何全局表。
 /// </summary>
-internal sealed class FrozenConfig
+internal sealed class FrozenSession
 {
-    private FrozenConfig(
-        long revision,
-        FrozenDevice[] devices,
-        FrozenListener[] listeners,
-        IReadOnlyDictionary<string, FrozenDevice> deviceMap,
-        IReadOnlyDictionary<string, FrozenListener> listenerMap,
-        IReadOnlyList<ApplyIssue> issues,
-        IReadOnlyList<string> channelIds)
+    private FrozenSession(
+        string sessionId,
+        string kindId,
+        string? codecId,
+        JsonElement? kindSettings,
+        JsonElement? codecSettings,
+        FrozenChannel[] channels,
+        string? defaultWriteChannelId,
+        SessionLimits limits,
+        FrozenHandshake handshake,
+        FrozenHeartbeat heartbeat,
+        IReadOnlyList<ApplyIssue> issues)
     {
-        Revision = revision;
-        Devices = devices;
-        Listeners = listeners;
-        DeviceMap = deviceMap;
-        ListenerMap = listenerMap;
+        SessionId = sessionId;
+        KindId = kindId;
+        CodecId = codecId;
+        KindSettings = kindSettings;
+        CodecSettings = codecSettings;
+        Channels = channels;
+        DefaultWriteChannelId = defaultWriteChannelId;
+        Limits = limits;
+        Handshake = handshake;
+        Heartbeat = heartbeat;
         Issues = issues;
-        ChannelIds = channelIds;
     }
 
-    public long Revision { get; }
+    public string SessionId { get; }
 
-    public FrozenDevice[] Devices { get; }
+    public string KindId { get; }
 
-    public FrozenListener[] Listeners { get; }
+    public string? CodecId { get; }
 
-    public IReadOnlyDictionary<string, FrozenDevice> DeviceMap { get; }
+    public JsonElement? KindSettings { get; }
 
-    public IReadOnlyDictionary<string, FrozenListener> ListenerMap { get; }
+    public JsonElement? CodecSettings { get; }
+
+    public FrozenChannel[] Channels { get; }
+
+    /// <summary>默认写通道。已在校验阶段解析为真实存在的 Client 通道标识。</summary>
+    public string? DefaultWriteChannelId { get; }
+
+    public SessionLimits Limits { get; }
+
+    public FrozenHandshake Handshake { get; }
+
+    public FrozenHeartbeat Heartbeat { get; }
 
     public IReadOnlyList<ApplyIssue> Issues { get; }
 
-    /// <summary>本次配置中由 <c>Channels</c> 展开而来的通道标识，保持书写顺序。</summary>
-    public IReadOnlyList<string> ChannelIds { get; }
-
     public bool IsValid => Issues.Count == 0;
 
-    public static FrozenConfig Empty { get; } = new(
-        0, [], [], new Dictionary<string, FrozenDevice>(0), new Dictionary<string, FrozenListener>(0), [], []);
-
     /// <summary>
-    /// 校验并冻结配置。所有失败在占用端口、拨号之前暴露，不在首次收包时才失败。
+    /// 校验并冻结一个 Session。所有失败都在占用端口、建立连接之前暴露。
     /// <paramref name="knownKinds"/> 为启动期冻结的注册表；未知 kindId 一律拒绝。
-    /// <paramref name="kindValidator"/> 让设备种类校验自己的固定扩展键。
     /// </summary>
-    public static FrozenConfig Create(
-        DriverConfig source,
-        long revision,
+    public static FrozenSession Create(
+        SessionDescriptor source,
         IReadOnlyCollection<string> knownKinds,
-        DriverLimits limits,
         KindValidator kindValidator,
         IReadOnlyCollection<string>? knownCodecs = null,
         CodecValidator? codecValidator = null)
     {
+        ArgumentNullException.ThrowIfNull(source);
+
         var issues = new List<ApplyIssue>();
-
-        // 双通道配置先展开成显式的设备与监听，之后走完全相同的校验路径。
-        // 展开失败只记录通道级 issue，仍继续校验其余条目，便于一次报全问题。
-        var expanded = ChannelExpander.Expand(source, issues);
-        var allDevices = expanded.Devices.Length == 0
-            ? source.Devices
-            : [.. source.Devices, .. expanded.Devices];
-        var allListeners = expanded.Listeners.Length == 0
-            ? source.Listeners
-            : [.. source.Listeners, .. expanded.Listeners];
-
-        var devices = new List<FrozenDevice>(allDevices.Length);
-        var listeners = new List<FrozenListener>(allListeners.Length);
-        var deviceMap = new Dictionary<string, FrozenDevice>(StringComparer.Ordinal);
-        var listenerMap = new Dictionary<string, FrozenListener>(StringComparer.Ordinal);
-        var consumedPorts = new Dictionary<string, string>(StringComparer.Ordinal);
-
-        foreach (var d in allDevices)
+        var id = (source.SessionId ?? "").Trim();
+        if (id.Length == 0)
         {
-            var id = (d.DeviceId ?? "").Trim();
-            if (id.Length == 0)
+            issues.Add(new ApplyIssue("session_id_empty", "Session 缺少 SessionId"));
+        }
+
+        var kind = (source.KindId ?? "").Trim();
+        if (kind.Length == 0)
+        {
+            issues.Add(new ApplyIssue("kind_id_empty", $"Session '{id}' 缺少 KindId", id));
+        }
+        else if (!knownKinds.Contains(kind))
+        {
+            issues.Add(new ApplyIssue("kind_unknown", $"Session '{id}' 的 KindId '{kind}' 未注册", id));
+        }
+
+        // 载荷编解码器（可选）：键必须已注册，参数交给 codec 自己校验。
+        var codec = (source.CodecId ?? "").Trim();
+        if (codec.Length > 0)
+        {
+            if (knownCodecs is null || !knownCodecs.Contains(codec))
             {
-                issues.Add(new ApplyIssue("device_id_empty", "设备缺少 DeviceId"));
+                issues.Add(new ApplyIssue("codec_unknown", $"Session '{id}' 的 CodecId '{codec}' 未注册", id));
+            }
+            else if (codecValidator?.Invoke(codec, SerializeElement(source.CodecSettings)) is { } codecError)
+            {
+                issues.Add(new ApplyIssue("codec_settings_invalid", $"Session '{id}' 的 CodecSettings 非法：{codecError}", id));
+            }
+        }
+
+        if (kind.Length > 0 && knownKinds.Contains(kind) &&
+            kindValidator(kind, SerializeElement(source.KindSettings)) is { } kindError)
+        {
+            issues.Add(new ApplyIssue("kind_settings_invalid", $"Session '{id}' 的 KindSettings 非法：{kindError}", id));
+        }
+
+        var limits = FreezeLimits(source.Limits, id, issues);
+        var handshake = FreezeHandshake(source.Handshake, id, issues, out var hsOk);
+        var heartbeat = FreezeHeartbeat(source.Heartbeat, id, issues, out var hbOk);
+
+        // ---- 通道：至少一个，标识唯一，方向各自的必填项齐全 ----
+        var channels = new List<FrozenChannel>();
+        var channelIds = new HashSet<string>(StringComparer.Ordinal);
+        var raw = source.Channels ?? [];
+
+        if (raw.Length == 0)
+        {
+            issues.Add(new ApplyIssue("channels_empty", $"Session '{id}' 没有通道；一个 Session 至少要有一条连接", id));
+        }
+
+        for (var i = 0; i < raw.Length; i++)
+        {
+            var c = raw[i];
+            if (c is null)
+            {
+                issues.Add(new ApplyIssue("channel_null", $"Session '{id}' 第 {i + 1} 个通道为 null", id));
                 continue;
             }
 
-            if (!deviceMap.TryAdd(id, null!))
+            var channelId = (c.ChannelId ?? "").Trim();
+            if (channelId.Length == 0)
             {
-                issues.Add(new ApplyIssue("device_duplicate", $"设备 '{id}' 重复定义", id));
+                issues.Add(new ApplyIssue("channel_id_empty", $"Session '{id}' 第 {i + 1} 个通道缺少 ChannelId", id));
                 continue;
             }
 
-            deviceMap.Remove(id);
-
-            var kind = (d.KindId ?? "").Trim();
-            if (kind.Length == 0)
+            if (!channelIds.Add(channelId))
             {
-                issues.Add(new ApplyIssue("kind_id_empty", $"设备 '{id}' 缺少 KindId", id));
+                issues.Add(new ApplyIssue("channel_duplicate", $"Session '{id}' 的通道 '{channelId}' 重复定义", id));
                 continue;
             }
 
-            if (!knownKinds.Contains(kind))
+            if (c.Direction == ChannelDirection.Client)
             {
-                issues.Add(new ApplyIssue("kind_unknown", $"设备 '{id}' 的 KindId '{kind}' 未注册", id));
-                continue;
-            }
+                var endpoints = FreezeEndpoints(c.Endpoints, id, channelId, issues, out var epOk);
+                var retry = FreezeRetry(c.Retry, id + "/" + channelId, issues, out var retryOk);
+                if (!epOk || !retryOk)
+                {
+                    continue;
+                }
 
-            if (d.Endpoints is null || d.Endpoints.Length == 0)
-            {
-                issues.Add(new ApplyIssue("endpoints_empty", $"设备 '{id}' 没有端点", id));
-                continue;
+                channels.Add(new FrozenChannel(
+                    channelId, ChannelDirection.Client, endpoints, retry,
+                    string.Empty, 0, 0, ListenerSessionMode.Replace, 0));
             }
-
-            var endpoints = new List<FrozenEndpoint>(d.Endpoints.Length);
-            var endpointIds = new HashSet<string>(StringComparer.Ordinal);
-            var bad = false;
-            for (var i = 0; i < d.Endpoints.Length; i++)
+            else
             {
-                var e = d.Endpoints[i];
-                var host = (e.Host ?? "").Trim();
+                var host = (c.Host ?? "").Trim();
                 if (host.Length == 0)
                 {
-                    issues.Add(new ApplyIssue("endpoint_host_empty", $"设备 '{id}' 第 {i + 1} 个端点缺少 Host", id));
-                    bad = true;
+                    issues.Add(new ApplyIssue("channel_host_empty", $"会话 '{id}' 通道 '{channelId}' 缺少监听地址", id));
                     continue;
                 }
 
-                if (e.Port is < 1 or > 65535)
+                // 0 表示由系统分配端口，便于测试与容器环境。
+                if (c.Port is < 0 or > 65535)
                 {
-                    issues.Add(new ApplyIssue("endpoint_port_range", $"设备 '{id}' 端点 '{host}' 端口 {e.Port} 越界", id));
-                    bad = true;
+                    issues.Add(new ApplyIssue("channel_port_range", $"会话 '{id}' 通道 '{channelId}' 端口 {c.Port} 越界", id));
                     continue;
                 }
 
-                if (e.SettleMs is < 0 or > 60_000)
+                if (c.Backlog is < 1 or > 4096)
                 {
-                    issues.Add(new ApplyIssue("endpoint_settle_range", $"设备 '{id}' 端点 '{host}' SettleMs 越界", id));
-                    bad = true;
+                    issues.Add(new ApplyIssue("channel_backlog_range", $"会话 '{id}' 通道 '{channelId}' Backlog 越界", id));
                     continue;
                 }
 
-                var endpointId = string.IsNullOrWhiteSpace(e.EndpointId) ? $"ep{i}" : e.EndpointId!.Trim();
-                if (!endpointIds.Add(endpointId))
-                {
-                    issues.Add(new ApplyIssue("endpoint_id_duplicate", $"设备 '{id}' 端点标识 '{endpointId}' 重复", id));
-                    bad = true;
-                    continue;
-                }
-
-                endpoints.Add(new FrozenEndpoint(endpointId, host, e.Port, TimeSpan.FromMilliseconds(e.SettleMs)));
-            }
-
-            var retry = FreezeRetry(d.Retry, id, issues, out var retryOk);
-            var heartbeat = FreezeHeartbeat(d.Heartbeat, id, issues, out var hbOk);
-            var handshake = FreezeHandshake(d.Handshake, id, issues, out var hsOk);
-            if (bad || !retryOk || !hbOk || !hsOk)
-            {
-                continue;
-            }
-
-            var settingsBytes = d.KindSettings is { } je
-                ? JsonSerializer.SerializeToUtf8Bytes(je, LiteDriverJsonContext.Default.JsonElement)
-                : [];
-
-            var validationError = kindValidator(kind, settingsBytes);
-            if (validationError is not null)
-            {
-                issues.Add(new ApplyIssue("kind_settings_invalid", $"设备 '{id}' 的 KindSettings 非法：{validationError}", id));
-                continue;
-            }
-
-            // 载荷编解码器（可选）：键必须已注册，参数交给 codec 自己校验。
-            var codec = (d.CodecId ?? "").Trim();
-            if (codec.Length > 0)
-            {
-                if (knownCodecs is null || !knownCodecs.Contains(codec))
+                if (c.MaxConnections is < 1 || c.MaxConnections > limits.MaxConnectionsPerChannel)
                 {
                     issues.Add(new ApplyIssue(
-                        "codec_unknown", $"设备 '{id}' 的 CodecId '{codec}' 未注册", id));
+                        "channel_max_connections_range",
+                        $"会话 '{id}' 通道 '{channelId}' MaxConnections 必须在 1..{limits.MaxConnectionsPerChannel}", id));
                     continue;
                 }
 
-                var codecError = codecValidator?.Invoke(codec, SerializeElement(d.CodecSettings));
-                if (codecError is not null)
-                {
-                    issues.Add(new ApplyIssue(
-                        "codec_settings_invalid",
-                        $"设备 '{id}' 的 CodecSettings 非法：{codecError}", id));
-                    continue;
-                }
+                channels.Add(new FrozenChannel(
+                    channelId, ChannelDirection.Server, [], new FrozenRetry(
+                        TimeSpan.FromMilliseconds(500), TimeSpan.FromMilliseconds(30_000), 0,
+                        TimeSpan.FromMilliseconds(3_000), TimeSpan.Zero),
+                    host, c.Port, c.Backlog, c.AcceptMode, c.MaxConnections));
             }
-
-            var frozen = new FrozenDevice(
-                id, kind, [.. endpoints], retry, heartbeat, handshake, CloneElement(d.KindSettings),
-                codec.Length == 0 ? null : codec, CloneElement(d.CodecSettings));
-            devices.Add(frozen);
-            deviceMap[id] = frozen;
         }
 
-        foreach (var l in allListeners)
+        if (hsOk is false || hbOk is false || !limits.IsValid)
         {
-            var id = (l.ListenerId ?? "").Trim();
-            if (id.Length == 0)
-            {
-                issues.Add(new ApplyIssue("listener_id_empty", "监听端点缺少 ListenerId"));
-                continue;
-            }
+            return Build(issues);
+        }
 
-            if (listenerMap.ContainsKey(id))
-            {
-                issues.Add(new ApplyIssue("listener_duplicate", $"监听端点 '{id}' 重复定义", id));
-                continue;
-            }
-
-            var kind = (l.KindId ?? "").Trim();
-            if (kind.Length == 0)
-            {
-                issues.Add(new ApplyIssue("kind_id_empty", $"监听端点 '{id}' 缺少 KindId", id));
-                continue;
-            }
-
-            if (!knownKinds.Contains(kind))
-            {
-                issues.Add(new ApplyIssue("kind_unknown", $"监听端点 '{id}' 的 KindId '{kind}' 未注册", id));
-                continue;
-            }
-
-            var host = (l.Host ?? "").Trim();
-            if (host.Length == 0)
-            {
-                issues.Add(new ApplyIssue("listener_host_empty", $"监听端点 '{id}' 缺少 Host", id));
-                continue;
-            }
-
-            // 0 表示由系统分配端口，便于测试与容器环境。
-            if (l.Port is < 0 or > 65535)
-            {
-                issues.Add(new ApplyIssue("listener_port_range", $"监听端点 '{id}' 端口 {l.Port} 越界", id));
-                continue;
-            }
-
-            if (l.Backlog is < 1 or > 4096)
-            {
-                issues.Add(new ApplyIssue("listener_backlog_range", $"监听端点 '{id}' Backlog 越界", id));
-                continue;
-            }
-
-            if (l.MaxSessions is < 1 || l.MaxSessions > limits.MaxSessionsPerListener)
+        // ---- 默认写通道：显式值必须存在且是 Client 通道；缺省取第一个 Client 通道 ----
+        var defaultWrite = (source.DefaultWriteChannelId ?? "").Trim();
+        string? resolvedDefault = null;
+        if (defaultWrite.Length > 0)
+        {
+            var target = channels.FirstOrDefault(ch => string.Equals(ch.ChannelId, defaultWrite, StringComparison.Ordinal));
+            if (target is null)
             {
                 issues.Add(new ApplyIssue(
-                    "listener_max_sessions_range",
-                    $"监听端点 '{id}' MaxSessions 必须在 1..{limits.MaxSessionsPerListener}", id));
-                continue;
+                    "default_write_channel_missing",
+                    $"会话 '{id}' 的 DefaultWriteChannelId '{defaultWrite}' 不存在", id));
             }
-
-            // 端口 0 由系统分配，彼此不会冲突，无需参与冲突检查。
-            if (l.Port != 0)
+            else if (!target.IsClient)
             {
-                var portKey = host + ":" + l.Port.ToString(System.Globalization.CultureInfo.InvariantCulture);
-                if (consumedPorts.TryGetValue(portKey, out var owner))
-                {
-                    issues.Add(new ApplyIssue("listener_port_conflict", $"监听端点 '{id}' 与 '{owner}' 抢占同一地址 {portKey}", id));
-                    continue;
-                }
-
-                consumedPorts[portKey] = id;
+                issues.Add(new ApplyIssue(
+                    "default_write_channel_not_writable",
+                    $"会话 '{id}' 的 DefaultWriteChannelId '{defaultWrite}' 是服务端通道，不能作为写通道", id));
             }
-
-            var handshake = FreezeHandshake(l.Handshake, id, issues, out var hsOk);
-            var heartbeat = FreezeHeartbeat(l.Heartbeat, id, issues, out var hbOk);
-            if (!hsOk || !hbOk)
+            else
             {
-                continue;
+                resolvedDefault = target.ChannelId;
             }
-
-            var settingsBytes = l.KindSettings is { } je
-                ? JsonSerializer.SerializeToUtf8Bytes(je, LiteDriverJsonContext.Default.JsonElement)
-                : [];
-            var validationError = kindValidator(kind, settingsBytes);
-            if (validationError is not null)
-            {
-                issues.Add(new ApplyIssue("kind_settings_invalid", $"监听端点 '{id}' 的 KindSettings 非法：{validationError}", id));
-                continue;
-            }
-
-            var listenerCodec = (l.CodecId ?? "").Trim();
-            if (listenerCodec.Length > 0)
-            {
-                if (knownCodecs is null || !knownCodecs.Contains(listenerCodec))
-                {
-                    issues.Add(new ApplyIssue(
-                        "codec_unknown", $"监听端点 '{id}' 的 CodecId '{listenerCodec}' 未注册", id));
-                    continue;
-                }
-
-                var codecError2 = codecValidator?.Invoke(listenerCodec, SerializeElement(l.CodecSettings));
-                if (codecError2 is not null)
-                {
-                    issues.Add(new ApplyIssue(
-                        "codec_settings_invalid",
-                        $"监听端点 '{id}' 的 CodecSettings 非法：{codecError2}", id));
-                    continue;
-                }
-            }
-
-            var frozen = new FrozenListener(
-                id, kind, host, l.Port, l.Backlog, l.SessionMode, l.MaxSessions, handshake, heartbeat, CloneElement(l.KindSettings),
-                listenerCodec.Length == 0 ? null : listenerCodec, CloneElement(l.CodecSettings));
-            listeners.Add(frozen);
-            listenerMap[id] = frozen;
+        }
+        else
+        {
+            resolvedDefault = channels.FirstOrDefault(ch => ch.IsClient)?.ChannelId;
         }
 
-        return new FrozenConfig(
-            revision, [.. devices], [.. listeners], deviceMap, listenerMap, issues, expanded.ChannelIds);
+        return new FrozenSession(
+            id, kind, codec.Length == 0 ? null : codec,
+            CloneElement(source.KindSettings), CloneElement(source.CodecSettings),
+            [.. channels], resolvedDefault, limits, handshake, heartbeat, issues);
+
+        FrozenSession Build(List<ApplyIssue> collected) => new(
+            id, kind, codec.Length == 0 ? null : codec,
+            CloneElement(source.KindSettings), CloneElement(source.CodecSettings),
+            [.. channels], null, limits, handshake, heartbeat, collected);
+    }
+
+    private static FrozenEndpoint[] FreezeEndpoints(
+        EndpointDescriptor[]? source,
+        string sessionId,
+        string channelId,
+        List<ApplyIssue> issues,
+        out bool ok)
+    {
+        ok = true;
+        if (source is null || source.Length == 0)
+        {
+            issues.Add(new ApplyIssue(
+                "endpoints_empty", $"会话 '{sessionId}' 的客户端通道 '{channelId}' 没有端点", sessionId));
+            ok = false;
+            return [];
+        }
+
+        var result = new List<FrozenEndpoint>(source.Length);
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+        for (var i = 0; i < source.Length; i++)
+        {
+            var e = source[i];
+            var host = (e.Host ?? "").Trim();
+            if (host.Length == 0)
+            {
+                issues.Add(new ApplyIssue(
+                    "endpoint_host_empty", $"会话 '{sessionId}' 通道 '{channelId}' 第 {i + 1} 个端点缺少 Host", sessionId));
+                ok = false;
+                continue;
+            }
+
+            if (e.Port is < 1 or > 65535)
+            {
+                issues.Add(new ApplyIssue(
+                    "endpoint_port_range", $"会话 '{sessionId}' 通道 '{channelId}' 端点 '{host}' 端口 {e.Port} 越界", sessionId));
+                ok = false;
+                continue;
+            }
+
+            if (e.SettleMs is < 0 or > 60_000)
+            {
+                issues.Add(new ApplyIssue(
+                    "endpoint_settle_range", $"会话 '{sessionId}' 通道 '{channelId}' 端点 '{host}' SettleMs 越界", sessionId));
+                ok = false;
+                continue;
+            }
+
+            var endpointId = string.IsNullOrWhiteSpace(e.EndpointId) ? $"ep{i}" : e.EndpointId!.Trim();
+            if (!ids.Add(endpointId))
+            {
+                issues.Add(new ApplyIssue(
+                    "endpoint_id_duplicate", $"会话 '{sessionId}' 通道 '{channelId}' 端点标识 '{endpointId}' 重复", sessionId));
+                ok = false;
+                continue;
+            }
+
+            result.Add(new FrozenEndpoint(endpointId, host, e.Port, TimeSpan.FromMilliseconds(e.SettleMs)));
+        }
+
+        return [.. result];
+    }
+
+    private static SessionLimits FreezeLimits(SessionLimits? source, string sessionId, List<ApplyIssue> issues)
+    {
+        source ??= new SessionLimits();
+        try
+        {
+            return source.ValidateAndFreeze();
+        }
+        catch (ArgumentException ex)
+        {
+            issues.Add(new ApplyIssue("limits_invalid", $"会话 '{sessionId}' 的资源上限非法：{ex.Message}", sessionId));
+            return source;
+        }
     }
 
     private static FrozenRetry FreezeRetry(RetryOptions? o, string target, List<ApplyIssue> issues, out bool ok)
@@ -473,7 +452,7 @@ internal sealed class FrozenConfig
     /// <summary>把可空 JsonElement 序列化为字节，供校验器使用。</summary>
     private static ReadOnlyMemory<byte> SerializeElement(JsonElement? element) =>
         element is { } e && e.ValueKind != JsonValueKind.Undefined
-            ? JsonSerializer.SerializeToUtf8Bytes(e, LiteDriverJsonContext.Default.JsonElement)
+            ? JsonSerializer.SerializeToUtf8Bytes(e, SessionJsonContext.Default.JsonElement)
             : ReadOnlyMemory<byte>.Empty;
 
     /// <summary>克隆 JsonElement，避免调用方持有原文档后修改或释放。</summary>

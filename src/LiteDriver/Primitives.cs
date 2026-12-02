@@ -2,7 +2,7 @@ using System.Buffers;
 
 namespace LiteDriver;
 
-/// <summary>驱动程序自身（对象）的生命周期状态。</summary>
+/// <summary>一个 Session 自身的生命周期状态。Session 之间互不影响。</summary>
 public enum RunState
 {
     Created,
@@ -13,7 +13,7 @@ public enum RunState
     Disposed
 }
 
-/// <summary>单个逻辑设备的链路状态。每次物理连接递增 <c>Epoch</c>。</summary>
+/// <summary>一条通道的链路状态。每次物理连接递增 <c>Epoch</c>。</summary>
 public enum LinkState
 {
     Idle,
@@ -27,14 +27,14 @@ public enum LinkState
     Stopped
 }
 
-/// <summary>连接的发起方向。</summary>
+/// <summary>连接的发起方向，与 <see cref="Configuration.ChannelDirection"/> 对应。</summary>
 public enum ConnectionDirection
 {
-    /// <summary>本端主动拨号到设备侧的 TCP Server。</summary>
-    Outbound,
+    /// <summary>本端主动拨号到对端：连接由本端发起。</summary>
+    Client,
 
-    /// <summary>设备侧主动连入，本端监听并接受。</summary>
-    Inbound
+    /// <summary>对端主动连入，本端监听并接受。</summary>
+    Server
 }
 
 /// <summary>命令的最终处置。区分“没发出去”“发出去了但结果未知”“设备拒绝”“设备已执行”。</summary>
@@ -82,36 +82,16 @@ public readonly record struct ConnectionId(long Value)
     public override string ToString() => Value.ToString(System.Globalization.CultureInfo.InvariantCulture);
 }
 
-/// <summary>一次配置事务的结果。</summary>
-public sealed record ApplyResult(
-    long Revision,
-    int Added,
-    int Updated,
-    int Removed,
-    int Unchanged,
-    IReadOnlyList<ApplyIssue> Issues)
-{
-    public bool Succeeded => Issues.Count == 0;
-}
-
-/// <summary>配置事务中的单条问题，<paramref name="Code"/> 供程序判断，<paramref name="Message"/> 供人阅读。</summary>
+/// <summary>校验或启动失败时的单条问题，<paramref name="Code"/> 供程序判断，<paramref name="Message"/> 供人阅读。</summary>
 public sealed record ApplyIssue(string Code, string Message, string? Target = null);
 
-/// <summary>单个增删改操作的结果码。</summary>
-public enum MutationStatus
+/// <summary>启动或校验的结果。<see cref="Issues"/> 为空表示成功。</summary>
+public sealed record ApplyResult(IReadOnlyList<ApplyIssue> Issues)
 {
-    Applied,
-    AlreadyExists,
-    NotFound,
-    Conflict,
-    Invalid,
-    NotRunning
-}
+    public bool Succeeded => Issues.Count == 0;
 
-/// <summary>单个增删改操作的结果。</summary>
-public sealed record MutationResult(MutationStatus Status, string? Target, long Revision, string? Message = null)
-{
-    public bool Succeeded => Status == MutationStatus.Applied;
+    /// <summary>把全部问题拼成一行，便于日志与断言输出。</summary>
+    public string Describe() => Issues.Count == 0 ? "" : string.Join("；", Issues.Select(i => i.Code + ": " + i.Message));
 }
 
 /// <summary>单向发送的结果。</summary>
@@ -182,10 +162,15 @@ public sealed class CommandResult : IDisposable
     }
 }
 
-/// <summary>资源上限。所有队列、帧长、会话数都有界，避免无上限内存增长。</summary>
-public sealed class DriverLimits
+/// <summary>
+/// 一个 Session 自己的资源上限。所有队列、帧长、连接数都有界，避免无上限内存增长。
+/// <para>
+/// 每个 Session 独立持有一份，Session 之间不共享、也没有进程级总上限。
+/// </para>
+/// </summary>
+public sealed class SessionLimits
 {
-    /// <summary>单帧最大字节数，超出即关闭当前链路。默认 1 MiB。</summary>
+    /// <summary>单帧最大字节数，超出即关闭当前连接。默认 1 MiB。</summary>
     public int MaxFrameSize { get; init; } = 1024 * 1024;
 
     /// <summary>单次 socket 读取的缓冲区大小，从 <see cref="ArrayPool{T}"/> 租用。默认 8 KiB。</summary>
@@ -194,47 +179,46 @@ public sealed class DriverLimits
     /// <summary>单连接待发送队列容量，超出返回 <see cref="CommandDisposition.BackpressureRejected"/>。默认 128。</summary>
     public int MaxWriteQueue { get; init; } = 128;
 
-    /// <summary>单个监听端点的最大并发会话数。默认 64。</summary>
-    public int MaxSessionsPerListener { get; init; } = 64;
-
-    /// <summary>全部监听端点的最大并发会话总数。默认 512。</summary>
-    public int MaxTotalSessions { get; init; } = 512;
+    /// <summary>本会话单个 Server 通道的最大并发连接数。默认 64。</summary>
+    public int MaxConnectionsPerChannel { get; init; } = 64;
 
     /// <summary>优雅停机的最长等待时间，超时后强制中断。默认 10 秒。</summary>
     public TimeSpan StopTimeout { get; init; } = TimeSpan.FromSeconds(10);
 
-    /// <summary>半帧缓存的最长保持时间，超时丢弃已缓存字节并关闭链路。默认 1 秒。</summary>
+    /// <summary>半帧缓存的最长保持时间，超时丢弃已缓存字节并关闭连接。默认 1 秒。</summary>
     public TimeSpan FrameCacheTimeout { get; init; } = TimeSpan.FromSeconds(1);
 
-    /// <summary>推送帧通道容量（每连接）。默认 256。</summary>
-    public int MaxPushQueue { get; init; } = 256;
+    /// <summary>消息回调队列容量（每连接）。默认 256。</summary>
+    public int MaxMessageQueue { get; init; } = 256;
 
-    internal DriverLimits ValidateAndFreeze()
+    internal bool IsValid { get; private set; } = true;
+
+    internal SessionLimits ValidateAndFreeze()
     {
         var issues = new List<string>();
         if (MaxFrameSize < 64) issues.Add("MaxFrameSize 必须 ≥ 64");
         if (ReadBufferSize < 512) issues.Add("ReadBufferSize 必须 ≥ 512");
         if (MaxWriteQueue < 1) issues.Add("MaxWriteQueue 必须 ≥ 1");
-        if (MaxSessionsPerListener < 1) issues.Add("MaxSessionsPerListener 必须 ≥ 1");
-        if (MaxTotalSessions < MaxSessionsPerListener) issues.Add("MaxTotalSessions 必须 ≥ MaxSessionsPerListener");
+        if (MaxConnectionsPerChannel < 1) issues.Add("MaxConnectionsPerChannel 必须 ≥ 1");
         if (StopTimeout <= TimeSpan.Zero) issues.Add("StopTimeout 必须为正");
         if (FrameCacheTimeout <= TimeSpan.Zero) issues.Add("FrameCacheTimeout 必须为正");
-        if (MaxPushQueue < 1) issues.Add("MaxPushQueue 必须 ≥ 1");
+        if (MaxMessageQueue < 1) issues.Add("MaxMessageQueue 必须 ≥ 1");
         if (issues.Count > 0)
         {
-            throw new ArgumentException("DriverLimits 非法：" + string.Join("；", issues));
+            throw new ArgumentException("SessionLimits 非法：" + string.Join("；", issues));
         }
 
-        return new DriverLimits
+        var frozen = new SessionLimits
         {
             MaxFrameSize = MaxFrameSize,
             ReadBufferSize = ReadBufferSize,
             MaxWriteQueue = MaxWriteQueue,
-            MaxSessionsPerListener = MaxSessionsPerListener,
-            MaxTotalSessions = MaxTotalSessions,
+            MaxConnectionsPerChannel = MaxConnectionsPerChannel,
             StopTimeout = StopTimeout,
             FrameCacheTimeout = FrameCacheTimeout,
-            MaxPushQueue = MaxPushQueue
+            MaxMessageQueue = MaxMessageQueue
         };
+
+        return frozen;
     }
 }

@@ -37,9 +37,9 @@ public sealed class PushFrame : IDisposable
 /// </summary>
 public readonly struct InboundSessionHandle
 {
-    private readonly SessionRunner? _runner;
+    private readonly ChannelConnection? _runner;
 
-    internal InboundSessionHandle(SessionRunner runner) => _runner = runner;
+    internal InboundSessionHandle(ChannelConnection runner) => _runner = runner;
 
     public bool IsValid => _runner is not null;
 
@@ -47,7 +47,7 @@ public readonly struct InboundSessionHandle
 
     public long Epoch => _runner?.Context.Epoch ?? 0;
 
-    public string? ListenerId => _runner?.Context.ListenerId;
+    public string? ChannelId => _runner?.Context.ChannelId;
 
     /// <summary>读取下一帧上报数据；会话结束时返回 <c>null</c>。</summary>
     public async ValueTask<PushFrame?> ReceiveAsync(CancellationToken cancellationToken = default)
@@ -123,5 +123,5 @@ public readonly struct InboundSessionHandle
         return true;
     }
 
-    public override string ToString() => $"inbound {ListenerId} conn={ConnectionId} epoch={Epoch}";
+    public override string ToString() => $"inbound {ChannelId} conn={ConnectionId} epoch={Epoch}";
 }

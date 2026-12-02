@@ -4,20 +4,21 @@
 
 ---
 
-## 一、DriverLimits
+## 一、SessionLimits
+
+每个 Session 独立持有一份，Session 之间不共享、也没有进程级总上限。
 
 | 参数 | 默认 | 边界 | 影响 |
 | --- | --- | --- | --- |
-| `MaxFrameSize` | 1 MiB | ≥ 64 | 单帧上限。超出即关闭当前链路。协议帧远小于此值时调小可降低单连接内存占用 |
+| `MaxFrameSize` | 1 MiB | ≥ 64 | 单帧上限。超出即关闭当前连接。协议帧远小于此值时调小可降低单连接内存占用 |
 | `ReadBufferSize` | 8 KiB | ≥ 512 | 单次 socket 读取的池化缓冲大小。高频小帧可调小，大帧可调大以减少系统调用 |
 | `MaxWriteQueue` | 128 | ≥ 1 | 单连接待发队列深度。超出返回 `BackpressureRejected`。队列越深，断链时被判 `Unknown` 的命令越多 |
-| `MaxSessionsPerListener` | 64 | ≥ 1 | 单监听端点并发会话上限。它是 `ListenerDescriptor.MaxSessions` 的上界 |
-| `MaxTotalSessions` | 512 | ≥ MaxSessionsPerListener | 全部监听端点会话总数上限 |
+| `MaxConnectionsPerChannel` | 64 | ≥ 1 | 本会话单个 Server 通道的并发连接上限，是 `ChannelDescriptor.MaxConnections` 的上界 |
 | `StopTimeout` | 10 s | > 0 | 优雅停机最长等待，超时强制中断并记 `CleanupTimeout` |
 | `FrameCacheTimeout` | 1 s | > 0 | 半帧缓存保持上限 |
-| `MaxPushQueue` | 256 | ≥ 1 | 入站推送帧通道容量，满时丢弃最旧并记 `FrameDropped` |
+| `MaxMessageQueue` | 256 | ≥ 1 | 每连接消息队列容量，满时丢弃最旧并记 `FrameDropped` |
 
-`DriverLimits` 在 `Build()` 时校验，非法直接抛 `ArgumentException`，不带病运行。
+`SessionLimits` 在启动校验时检查，非法即报 `limits_invalid`，不带病运行。
 
 ---
 
@@ -128,85 +129,98 @@ builder.RegisterKind("delimited", ctx => new DelimitedKind(ctx), DelimitedKind.V
 
 > 仅配结束标记时，结束标记之前的全部字节都算一帧内容，断线后残留的半截数据会并入下一帧。这是缺少起始标记的固有约束，不是缺陷。
 
-## 五、EndpointDescriptor
+## 五、EndpointDescriptor（Client 通道）
 
 | 参数 | 默认 | 边界 | 说明 |
 | --- | --- | --- | --- |
 | `Host` | 必填 | 非空 | 主机名或 IP。每次重连重新解析 DNS |
-| `Port` | 必填 | 1..65535 | 设备端口 |
-| `EndpointId` | 自动 | 同一设备内唯一 | 仅用于日志与冷却区分 |
+| `Port` | 必填 | 1..65535 | 对端端口 |
+| `EndpointId` | 自动 | 同一通道内唯一 | 仅用于日志与冷却区分 |
 | `SettleMs` | 0 | 0..60000 | 连接成功后的额外静默，用于限制连接速率敏感的设备 |
 
 多端点按轮转选择，配合 `EndpointCooldownMs` 实现容灾切换。
 
 ---
 
-## 六、ListenerDescriptor
+## 六、ChannelDescriptor
+
+一个通道就是一条 TCP 连接，方向由 `Direction` 决定。两种方向使用的字段不同。
+
+### Client 方向
 
 | 参数 | 默认 | 边界 | 说明 |
 | --- | --- | --- | --- |
-| `ListenerId` | 必填 | 非空、唯一 | 监听端点标识 |
-| `KindId` | 必填 | 已注册 | 入站会话使用的设备种类 |
-| `Host` | `0.0.0.0` | 非空 | `0.0.0.0` 监听全部网卡，测试建议 `127.0.0.1` |
-| `Port` | 必填 | 0..65535，0 表示系统分配 | 测试与容器环境用 0，实际端口用 `GetListenerPorts()` 读取 |
-| `Backlog` | 32 | 1..4096 | listen backlog |
-| `SessionMode` | `Replace` | `Replace` / `Multi` | `Replace`：该端点同时只保留一个活动连接，新连接到来立刻顶掉旧连接；`Multi`：允许多会话并发 |
-| `MaxSessions` | 64 | 1..MaxSessionsPerListener | 该端点会话上限，仅在 `Multi` 模式下生效；`Replace` 模式下恒为 1 |
+| `ChannelId` | 必填 | 会话内唯一 | 通道标识 |
+| `Endpoints` | 必填 | 至少一个 | 按顺序尝试的拨号端点 |
+| `Retry` | 见 RetryOptions | — | 重连退避参数 |
 
-同一 `Host:Port`（非 0）被两个端点占用时，配置校验阶段即报 `listener_port_conflict`。
+### Server 方向
+
+| 参数 | 默认 | 边界 | 说明 |
+| --- | --- | --- | --- |
+| `ChannelId` | 必填 | 会话内唯一 | 通道标识 |
+| `Host` | `0.0.0.0` | 非空 | `0.0.0.0` 监听全部网卡，测试建议 `127.0.0.1` |
+| `Port` | 必填 | 0..65535，0 表示系统分配 | 实际端口用 `GetBoundPort(channelId)` 读取 |
+| `Backlog` | 32 | 1..4096 | listen backlog |
+| `AcceptMode` | `Replace` | `Replace` / `Multi` | `Replace`：同时只保留一条连接，新连接立刻顶掉旧的；`Multi`：允许多连接并发 |
+| `MaxConnections` | 64 | 1..MaxConnectionsPerChannel | 仅在 `Multi` 模式下生效；`Replace` 下恒为 1 |
+
+> **不做跨会话端口仲裁**：两个 Session 想监听同一 `Host:Port` 时，由操作系统 `bind` 直接报错，
+> Session 启动失败并回到 `Created`。这是「Session 相互独立」的直接结果。
+> 编排层会在编译期额外做一次静态端口冲突检查，让用户在图里就发现问题。
 
 ---
 
-## 六·五、ChannelDescriptor（双通道）
+## 六·五、SessionDescriptor
 
-一台设备用两条连接分别收发时使用。`Channels` 与 `Devices` / `Listeners` 完全共存。
-
-```csharp
-new ChannelDescriptor
-{
-    ChannelId = "plc-1",             // 必填，展开后同时是 DeviceId 与 ListenerId
-    KindId = "modbus-like",          // 两侧共用协议；可被侧级覆盖
-    CodecId = "text",                // 两侧共用 codec；可被侧级覆盖
-    KindSettings = null,             // 两侧共用私有参数
-    CodecSettings = null,
-    Sender = new ChannelSenderOptions
-    {
-        Endpoints = [new EndpointDescriptor { Host = "192.168.1.10", Port = 502 }],
-        Retry = new RetryOptions { InitialMs = 500, MaxMs = 30_000, Jitter = 0.2 },
-        Heartbeat = new HeartbeatOptions { Enabled = false },
-        Handshake = new HandshakeOptions { TimeoutMs = 3000 }
-    },
-    Receiver = new ChannelReceiverOptions
-    {
-        Host = "0.0.0.0",
-        Port = 0,
-        SessionMode = ListenerSessionMode.Replace,
-        MaxSessions = 64
-    }
-}
-```
+一个 Session 对应一台设备，聚合协议能力与全部通道。
 
 | 参数 | 默认 | 说明 |
 | --- | --- | --- |
-| `ChannelId` | 必填 | 非空、唯一；同时作为展开后的 `DeviceId` 与 `ListenerId` |
-| `KindId` | 必填（或两侧各自指定） | 两侧共用的设备种类 |
-| `CodecId` | `null` | 两侧共用的编解码器；`null` 表示不用 |
-| `Sender` | `null` | 发送侧；`null` 表示该通道只接收 |
-| `Receiver` | `null` | 接收侧；`null` 表示该通道只发送 |
+| `SessionId` | 必填 | 会话标识，仅用于日志与诊断，不参与任何全局注册 |
+| `KindId` | 必填 | 协议种类键，决定帧解析器与组帧器 |
+| `CodecId` | `null` | 载荷编解码器键；`null` 表示不做语义转换 |
+| `KindSettings` / `CodecSettings` | `null` | 各自的私有参数，由实现按固定键校验 |
+| `Channels` | 必填 | 至少一条通道，方向自由组合 |
+| `DefaultWriteChannelId` | 首条 Client 通道 | 默认写通道；显式指定时必须是 Client 通道 |
+| `Limits` | 见 SessionLimits | 本会话自有资源上限 |
+| `Handshake` / `Heartbeat` | 见对应章节 | 应用于本会话全部通道 |
 
-侧级覆盖规则：
+常用校验码：`session_id_empty`、`kind_unknown`、`codec_unknown`、`channels_empty`、
+`channel_duplicate`、`endpoints_empty`、`channel_port_range`、
+`default_write_channel_missing`、`default_write_channel_not_writable`。
 
-| 字段 | 侧级为 `null` | 侧级为具体值 |
-| --- | --- | --- |
-| `KindId` | 继承通道级 | 覆盖通道级 |
-| `CodecId` | 继承通道级 | 覆盖；空字符串表示该侧**不用** codec |
-| `KindSettings` / `CodecSettings` | 继承通道级 | 覆盖通道级 |
+### 双通道示例：一条下发、一条上报
 
-`Sender` 与 `Receiver` 同时为 `null` 报 `channel_no_side`。展开出的设备与监听仍走原有
-全部校验（`kind_unknown` / `codec_unknown` / `endpoint_*` / `listener_*`），通道层不绕过任何一条。
+```csharp
+new SessionDescriptor
+{
+    SessionId = "plc-1",
+    KindId = "modbus-like",
+    CodecId = "text",
+    DefaultWriteChannelId = "cmd",
+    Channels =
+    [
+        new ChannelDescriptor                       // 本端拨号：下发命令
+        {
+            ChannelId = "cmd",
+            Direction = ChannelDirection.Client,
+            Endpoints = [new EndpointDescriptor { Host = "192.168.1.10", Port = 502 }],
+            Retry = new RetryOptions { InitialMs = 500, MaxMs = 30_000, Jitter = 0.2 }
+        },
+        new ChannelDescriptor                       // 本端监听：接收上报
+        {
+            ChannelId = "report",
+            Direction = ChannelDirection.Server,
+            Host = "0.0.0.0",
+            Port = 0,
+            AcceptMode = ListenerSessionMode.Replace
+        }
+    ]
+}
+```
 
-> 接收侧默认 `SessionMode = Replace`，符合「一台设备一条上报连接」的现场语义。
-> 若多台设备共用同一个上报端口，才需要显式设成 `Multi`。
+两条连接都由这个 Session 自己维护，业务只管 `SendMessageAsync` 与 `OnMessage` 回调。
 
 ---
 
@@ -215,20 +229,41 @@ new ChannelDescriptor
 ### 开发调试
 
 ```csharp
-new DeviceDescriptor
+new ChannelDescriptor
 {
+    Direction = ChannelDirection.Client,
     Retry = new RetryOptions { InitialMs = 200, MaxMs = 2000, Jitter = 0.2 },
-    Heartbeat = new HeartbeatOptions { Enabled = false },
-    Handshake = new HandshakeOptions { TimeoutMs = 2000 }
+    // Heartbeat 与 Handshake 属于 SessionDescriptor 级别
 }
 ```
 
 ### 生产车间（多数 PLC）
 
 ```csharp
-new DeviceDescriptor
+new ChannelDescriptor
 {
-    Retry = new RetryOptions { InitialMs = 1000, MaxMs = 30000, Jitter = 0.3, ConnectTimeoutMs = 3000 },
+    Direction = ChannelDirection.Client,
+    Retry = new RetryOptions { InitialMs = 1000, MaxMs = 30000, Jitter = 0.3, ConnectTimeoutMs = 3000 }
+}
+```
+
+### 弱网 / 无线网关
+
+```csharp
+new ChannelDescriptor
+{
+    Direction = ChannelDirection.Client,
+    Retry = new RetryOptions { InitialMs = 2000, MaxMs = 60000, Jitter = 0.4, ConnectTimeoutMs = 8000 }
+}
+```
+
+配合 `SessionLimits.MaxWriteQueue` 调小（如 16），缩短断链时可判 `Unknown` 的命令窗口。
+
+心跳与握手参数放在 `SessionDescriptor` 上（对本会话全部通道生效）：
+
+```csharp
+new SessionDescriptor
+{
     Heartbeat = new HeartbeatOptions
     {
         Enabled = true,
@@ -241,47 +276,42 @@ new DeviceDescriptor
 }
 ```
 
-### 弱网 / 无线网关
-
-```csharp
-new DeviceDescriptor
-{
-    Retry = new RetryOptions { InitialMs = 2000, MaxMs = 60000, Jitter = 0.4, ConnectTimeoutMs = 8000 },
-    Heartbeat = new HeartbeatOptions
-    {
-        Enabled = true,
-        IntervalMs = 10000,
-        Misses = 4,              // 40 s 判死
-        SilentMs = 60000,
-        ResponseTimeoutMs = 5000
-    },
-    Handshake = new HandshakeOptions { TimeoutMs = 10000 }
-}
-```
-
-配合 `DriverLimits.MaxWriteQueue` 调小（如 16），缩短断链时可判 `Unknown` 的命令窗口。
-
 ---
 
-## 八、配置变更语义
+## 八、生命周期与变更语义
 
-`ApplyAsync` 是单写者事务：
+Session 没有全局配置事务：**一个 Session 只负责它自己**。
 
-1. **Validate**：ID 唯一、kind 已注册、端口范围、时间范围、端口冲突、kind 私有参数
+### 启动
+
+`StartAsync` 单写者串行执行：
+
+1. **Validate**：SessionId 非空、kind/codec 已注册、通道标识唯一、Client 通道有端点、
+   Server 通道端口与 backlog 合法、默认写通道存在且可写、私有参数通过各自校验器
 2. **Freeze**：克隆集合与 `JsonElement`，生成不可变快照
-3. **Stage**：为新增监听端点预绑定端口；任一失败即释放本轮新建资源并返回 `stage_failed`
-4. **Commit**：原子替换快照并递增 `Revision`
-5. **Retire**：停用旧代，等待其任务退出
+3. **Bind**：为 Server 通道预绑定端口；任一失败即释放本轮新建资源，返回 `channel_bind_failed`
+4. **Start**：启动全部通道与消息泵，状态转 `Running`
 
-任一步失败，驱动继续用上一次成功的快照服务。
+任一步失败，Session 回到 `Created`，不留下半启动资源。
 
-**更新判定**：设备端点与 `KindSettings` 不变时复用传输（soft update，不重建 socket）；端点或种类变化则停旧代建新代（break-before-make）。首版不支持同一逻辑设备同时持有两条活动连接。
+### 变更
+
+改动配置就是**停掉旧 Session 再启动一个新的**，或直接用新描述新建一个 Session。
+没有全局 Revision、没有跨会话回滚——这是「Session 相互独立」的直接结果。
+
+编排层在此之上自行实现按描述签名比对：签名未变的 Session 原样保留，
+变化的按新描述重建，因此热应用不必重启后端服务。
+
+### 连接级别的更新判定
+
+Client 通道的端点数与地址不变时，退避与心跳等参数变化不会重建 socket；
+端点或种类变化则由新的 Session 描述承载，旧连接拆除、新连接建立（break-before-make）。
 
 ---
 
 ## 九、可观测指标建议
 
-用 `DriverMetrics.Snapshot()` 或自定义 `IDriverObserver` 采集：
+用 `SessionMetrics.Snapshot()` 或自定义 `ISessionObserver` 采集：
 
 | 指标 | 异常信号 |
 | --- | --- |
