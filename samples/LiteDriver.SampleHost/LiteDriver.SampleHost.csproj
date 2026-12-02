@@ -14,6 +14,7 @@
   <ItemGroup>
     <ProjectReference Include="../../src/LiteDriver/LiteDriver.csproj" />
     <ProjectReference Include="../../src/LiteDriver.Hosting/LiteDriver.Hosting.csproj" />
+    <ProjectReference Include="../../src/LiteDriver.Orchestration/LiteDriver.Orchestration.csproj" />
   </ItemGroup>
 
   <ItemGroup>

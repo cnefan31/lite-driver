@@ -49,13 +49,20 @@ public sealed class OrchestrationDocument
     public SessionDescriptor[]? Sessions { get; set; }
 
     /// <summary>
-    /// 图里存在未编入会话的数据处理节点时，给出这些节点类型，便于调用方提示用户。
-    /// 用于说明「部署后只建连接、不做数据处理」这一限制不是静默的。
+    /// 属于数据处理链路、不会被编译进 <see cref="Sessions"/> 的节点类型。
+    /// 集中在此一处，避免调用方各自硬编码同一份清单。
+    /// </summary>
+    public static IReadOnlyList<string> DataFlowNodeTypes { get; } =
+        ["decoder", "encoder", "transform", "handler", "sink"];
+
+    /// <summary>
+    /// 图里存在、但不会随配置部署的数据处理节点类型，便于调用方提示用户。
+    /// 说明「部署后只建连接、不做数据处理」这一限制不是静默的。
     /// </summary>
     public IReadOnlyList<string> UncompiledDataFlowNodeTypes =>
         Graph.Nodes
             .Select(n => n.NodeType)
-            .Where(t => t is "decoder" or "encoder" or "transform" or "handler" or "sink")
+            .Where(t => DataFlowNodeTypes.Contains(t, StringComparer.Ordinal))
             .Distinct(StringComparer.Ordinal)
             .ToList();
 

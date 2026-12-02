@@ -276,7 +276,7 @@ public static class Program
                              root.TryGetProperty("sessions", out _) || root.TryGetProperty("Sessions", out _);
             if (isDocument)
             {
-                // 收集图里存在、但不会被编译进会话的数据处理节点类型。
+                // 用文档类型统一收集，避免与 OrchestrationDocument 各写一份清单。
                 var dataFlow = new List<string>();
                 if ((root.TryGetProperty("graph", out var g) || root.TryGetProperty("Graph", out g)) &&
                     g.ValueKind == System.Text.Json.JsonValueKind.Object &&
@@ -289,7 +289,8 @@ public static class Program
                             nt.ValueKind == System.Text.Json.JsonValueKind.String)
                         {
                             var type = nt.GetString();
-                            if (type is "decoder" or "encoder" or "transform" or "handler" or "sink" &&
+                            if (type is not null &&
+                                LiteDriver.Orchestration.OrchestrationDocument.DataFlowNodeTypes.Contains(type) &&
                                 !dataFlow.Contains(type))
                             {
                                 dataFlow.Add(type);
