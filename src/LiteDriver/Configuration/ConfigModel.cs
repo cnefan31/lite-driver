@@ -17,8 +17,8 @@ public sealed class SessionDescriptor
     public string SessionId { get; init; } = "";
 
     /// <summary>
-    /// 协议种类键：决定帧解析器与组帧器。必须已在
-    /// <see cref="SessionCatalog.RegisterKind"/> 注册。
+    /// 协议种类键：决定帧解析器与组帧器。必须在启动期用
+    /// <c>SessionCatalog.RegisterKind</c> 注册。
     /// </summary>
     public string KindId { get; init; } = "";
 
