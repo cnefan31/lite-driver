@@ -6,7 +6,7 @@ LiteDriver 的可视化**功能编排**库。用浏览器拖拽组件、连线�
 
 ## 它解决什么
 
-原先改一个端点或加一个监听，要改配置文件再重启进程。现在可以在页面上直接编排，点「保存并应用」即热生效——连接层的增删改由 `LiteDriver.ApplyAsync` 的事务语义保证，失败自动保留上一次成功的配置。
+原先改一个端点或加一个监听，要改配置文件再重启进程。现在可以在页面上直接编排，点「保存并应用」即热生效——连接层的增删改由每个设备节点各自 `Session` 的启动校验保证，失败自动保留上一次成功的配置。
 
 ## 快速开始
 
@@ -242,7 +242,7 @@ var engine = new OrchestrationEngine(protocols, nodeTypes: nodeTypes);
 | --- | --- | --- |
 | GET | `/api/health` | 健康检查 |
 | GET | `/api/protocols` | 可用协议与参数字段 |
-| GET | `/api/nodetypes` | 节点类型、端口声明与字段（驱动托盘与属性面板） |
+| GET | `/api/nodetypes` | 节点类型、端口声明与字段（渲染左侧托盘与属性面板） |
 | GET | `/api/registry` | 注册表候选（kinds/codecs/transforms/handlers/sinks） |
 | POST | `/api/connectable` | 判断两个端口能否相连 |
 | GET | `/api/graph` | 当前已保存的编排图 |

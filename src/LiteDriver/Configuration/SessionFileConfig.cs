@@ -75,9 +75,9 @@ public sealed class SessionSet : IAsyncDisposable, IDisposable
     /// 逐个校验并启动配置里的全部 Session。
     /// 某个失败只记录进报告，不影响其它 Session 启动。
     /// </summary>
-    internal async ValueTask<SessionSetStartReport> StartAllAsync(
+    public async ValueTask<SessionSetStartReport> StartAllAsync(
         IEnumerable<SessionDescriptor> descriptors,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken = default)
     {
         var started = new List<string>();
         var failures = new List<SessionStartFailure>();

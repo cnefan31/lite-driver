@@ -915,4 +915,64 @@ public sealed class SessionModelTests
             Assert.Equal("listen", accepted.ChannelId);
         }
     }
+
+    [Fact]
+    public async Task Should_StartAllAndIsolateBindingFailure()
+    {
+        // SessionSet 的语义：每个描述一个独立 Session，
+        // 一个绑定失败不影响其余，报告要如实区分成功与失败。
+        var occupied = new CountingPeer();
+        occupied.Start();
+
+        var catalog = new SessionCatalog()
+            .RegisterKind("line-lp", static ctx => new LineDeviceKind(ctx))
+            .UseObserver(NullSessionObserver.Instance);
+
+        await using var set = catalog.BuildSet();
+        var report = await set.StartAllAsync(
+        [
+            new SessionDescriptor
+            {
+                SessionId = "good", KindId = "line-lp",
+                Channels =
+                [
+                    new ChannelDescriptor
+                    {
+                        ChannelId = "listen", Direction = ChannelDirection.Server,
+                        Host = "127.0.0.1", Port = 0
+                    }
+                ]
+            },
+            new SessionDescriptor
+            {
+                SessionId = "bad", KindId = "line-lp",
+                Channels =
+                [
+                    new ChannelDescriptor
+                    {
+                        ChannelId = "listen", Direction = ChannelDirection.Server,
+                        Host = "127.0.0.1", Port = occupied.Port
+                    }
+                ]
+            }
+        ]);
+
+        Assert.False(report.AllSucceeded);
+        Assert.Equal(["good"], report.Started.ToArray());
+        Assert.Single(report.Failed);
+        Assert.Equal("bad", report.Failed[0].SessionId);
+        Assert.Contains(report.Failed[0].Issues, i => i.Code == "channel_bind_failed");
+
+        // 健康的那个照常在监听，且端口真实可用。
+        Assert.True(set.TryGet("good", out var good));
+        var port = good.GetBoundPort("listen");
+        Assert.True(port > 0);
+
+        using var probe = new TcpClient();
+        await probe.ConnectAsync(IPAddress.Loopback, port).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(probe.Connected);
+
+        // 失败的那个不应残留在集合里。
+        Assert.False(set.TryGet("bad", out _));
+    }
 }

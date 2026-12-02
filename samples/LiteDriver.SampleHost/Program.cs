@@ -175,64 +175,66 @@ public static class Program
         builder.Logging.SetMinimumLevel(LogLevel.Information);
 
         // 配置里引用的每个 kindId 都必须在启动期注册，否则该会话会以 kind_unknown 被拒。
-        builder.Services.AddSession(
-            catalog => catalog
-                .RegisterKind("line-lp", static ctx => new LineDeviceKind(ctx), LineKindSettings.Validate)
-                .RegisterKind("line-hb", static ctx => new LineHeartbeatKind(ctx))
-                .RegisterKind("length-prefix", static ctx => new LengthPrefixKind(ctx), LengthPrefixKind.ValidateSettings)
-                .RegisterKind("terminator", static ctx => new TerminatorKind(ctx), TerminatorKind.ValidateSettings)
-                .RegisterKind("fixed-length", static ctx => new FixedLengthKind(ctx), FixedLengthKind.ValidateSettings)
-                .RegisterKind("passthrough", static ctx => new PassthroughKind(ctx)),
-            host => { });
-        builder.Services.AddSessionObserver<LoggingObserver>();
-
-        using var host = builder.Build();
-        var logger = host.Services.GetRequiredService<ILoggerFactory>().CreateLogger("SampleHost.Config");
-        var session = host.Services.GetRequiredService<Session>();
-
-        await host.StartAsync();
-
-        foreach (var descriptor in descriptors)
-        {
-            var result = await session.StartAsync(descriptor).ConfigureAwait(false);
-            if (result.Succeeded)
-            {
-                // 服务端通道必须报出实际端口，否则用户不知道服务在哪监听。
-                var channels = string.Join("，", descriptor.Channels.Select(c =>
+        // 每个设备描述各建一个独立 Session——这正是 Session 模型的语义：
+        // 一台设备一个 Session，互不影响，单个失败不牵连其余。
+        var catalog = new SessionCatalog()
+            .RegisterKind("line-lp", static ctx => new LineDeviceKind(ctx), LineKindSettings.Validate)
+            .RegisterKind("line-hb", static ctx => new LineHeartbeatKind(ctx))
+            .RegisterKind("length-prefix", static ctx => new LengthPrefixKind(ctx), LengthPrefixKind.ValidateSettings)
+            .RegisterKind("terminator", static ctx => new TerminatorKind(ctx), TerminatorKind.ValidateSettings)
+            .RegisterKind("fixed-length", static ctx => new FixedLengthKind(ctx), FixedLengthKind.ValidateSettings)
+            .RegisterKind("passthrough", static ctx => new PassthroughKind(ctx))
+            .UseObserver(new LoggingObserver(
+                LoggerFactory.Create(b => b.AddSimpleConsole(o =>
                 {
-                    if (c.Direction != ChannelDirection.Server)
-                    {
-                        return c.ChannelId + "(客户端)";
-                    }
+                    o.SingleLine = true;
+                    o.TimestampFormat = "HH:mm:ss.fff ";
+                })).CreateLogger<LoggingObserver>()));
 
-                    var port = session.GetBoundPort(c.ChannelId);
-                    return $"{c.ChannelId}(监听 {c.Host}:{port})";
-                }));
-
-                logger.LogInformation("会话 {Id} 已启动：{Channels}", descriptor.SessionId, channels);
-            }
-            else
-            {
-                logger.LogError("会话 {Id} 启动失败：{Issues}", descriptor.SessionId, result.Describe());
-            }
-        }
-
-        if (session.State != RunState.Running)
+        var logger = LoggerFactory.Create(b => b.AddSimpleConsole(o =>
         {
-            Console.Error.WriteLine("没有任何会话启动成功，退出。");
-            await host.StopAsync().ConfigureAwait(false);
+            o.SingleLine = true;
+            o.TimestampFormat = "HH:mm:ss.fff ";
+        })).CreateLogger("SampleHost.Config");
+
+        await using var set = catalog.BuildSet();
+        var report = await set.StartAllAsync(descriptors).ConfigureAwait(false);
+
+        if (report.Started.Count == 0)
+        {
+            Console.Error.WriteLine("没有任何会话启动成功：" + report.Describe());
             return 2;
         }
 
-        var listening = descriptors
-            .SelectMany(d => d.Channels
-                .Where(c => c.Direction == ChannelDirection.Server)
-                .Select(c => $"{d.SessionId}/{c.ChannelId} -> {c.Host}:{session.GetBoundPort(c.ChannelId)}"))
-            .ToList();
+        foreach (var failure in report.Failed)
+        {
+            logger.LogError("会话 {Id} 启动失败：{Issues}",
+                failure.SessionId, string.Join("；", failure.Issues.Select(i => i.Code + ": " + i.Message)));
+        }
+
+        // 只报真正启动成功的会话及其实际端口，避免把失败的会话也列进来。
+        var listening = new List<string>();
+        foreach (var id in report.Started)
+        {
+            if (!set.TryGet(id, out var started))
+            {
+                continue;
+            }
+
+            foreach (var channel in descriptors.First(d => d.SessionId == id).Channels)
+            {
+                if (channel.Direction != ChannelDirection.Server)
+                {
+                    continue;
+                }
+
+                listening.Add($"{id}/{channel.ChannelId} -> {channel.Host}:{started.GetBoundPort(channel.ChannelId)}");
+            }
+        }
 
         Console.WriteLine(listening.Count > 0
-            ? "配置已加载，正在监听：" + string.Join("；", listening)
-            : "配置已加载（无服务端通道，仅出站）。");
+            ? $"已启动 {report.Started.Count} 个会话，正在监听：" + string.Join("；", listening)
+            : $"已启动 {report.Started.Count} 个会话（无服务端通道，仅出站）。");
 
         // 会话只承载连接层；图里的数据处理节点不会被编译进来，必须明确告知，
         // 否则用户会以为部署后数据已经被处理。
@@ -252,7 +254,7 @@ public static class Program
         };
         await stop.Task.ConfigureAwait(false);
 
-        await host.StopAsync().ConfigureAwait(false);
+        // await using 的 SessionSet 会逐个停止并释放会话。
         Console.WriteLine("已停止。");
         return 0;
     }
