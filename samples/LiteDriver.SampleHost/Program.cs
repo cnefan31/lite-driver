@@ -2,6 +2,7 @@ using System.Text;
 using LiteDriver.Configuration;
 using LiteDriver.Hosting;
 using LiteDriver.Observability;
+using LiteDriver.Protocol;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -16,6 +17,13 @@ public static class Program
 {
     public static async Task<int> Main(string[] args)
     {
+        // 传了 --config 就走「配置文件驱动」模式，否则跑内置演示。
+        var configPath = GetArg(args, "--config");
+        if (configPath is not null)
+        {
+            return await RunFromConfigAsync(args, configPath).ConfigureAwait(false);
+        }
+
         var builder = Host.CreateApplicationBuilder(args);
 
         builder.Logging.ClearProviders();
@@ -125,6 +133,146 @@ public static class Program
         logger.LogInformation("已停机，模拟设备累计命令 {Count} 条", fake.TotalCommands);
         return 0;
     }
+
+    /// <summary>
+    /// 用一份保存好的配置文件启动。支持两种输入：纯 <see cref="SessionFileConfig"/>，
+    /// 或编排导出的文档（取其 sessions）。这样从编排页面导出的文件可以直接上线。
+    /// 配置非法或一个会话都起不来时返回非零码，不带病运行。
+    /// </summary>
+    private static async Task<int> RunFromConfigAsync(string[] args, string path)
+    {
+        if (!File.Exists(path))
+        {
+            Console.Error.WriteLine($"配置文件不存在：{path}");
+            return 2;
+        }
+
+        List<SessionDescriptor> descriptors;
+        try
+        {
+            descriptors = await LoadDescriptorsAsync(path).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is System.Text.Json.JsonException or IOException)
+        {
+            Console.Error.WriteLine($"配置文件读取失败：{ex.Message}");
+            return 2;
+        }
+
+        if (descriptors.Count == 0)
+        {
+            Console.Error.WriteLine($"配置文件 {path} 不含任何会话，拒绝启动。");
+            return 2;
+        }
+
+        var builder = Host.CreateApplicationBuilder(args);
+        builder.Logging.ClearProviders();
+        builder.Logging.AddSimpleConsole(o =>
+        {
+            o.SingleLine = true;
+            o.TimestampFormat = "HH:mm:ss.fff ";
+        });
+        builder.Logging.SetMinimumLevel(LogLevel.Information);
+
+        // 配置里引用的每个 kindId 都必须在启动期注册，否则该会话会以 kind_unknown 被拒。
+        builder.Services.AddSession(
+            catalog => catalog
+                .RegisterKind("line-lp", static ctx => new LineDeviceKind(ctx), LineKindSettings.Validate)
+                .RegisterKind("line-hb", static ctx => new LineHeartbeatKind(ctx))
+                .RegisterKind("length-prefix", static ctx => new LengthPrefixKind(ctx), LengthPrefixKind.ValidateSettings)
+                .RegisterKind("terminator", static ctx => new TerminatorKind(ctx), TerminatorKind.ValidateSettings)
+                .RegisterKind("fixed-length", static ctx => new FixedLengthKind(ctx), FixedLengthKind.ValidateSettings)
+                .RegisterKind("passthrough", static ctx => new PassthroughKind(ctx)),
+            host => { });
+        builder.Services.AddSessionObserver<LoggingObserver>();
+
+        using var host = builder.Build();
+        var logger = host.Services.GetRequiredService<ILoggerFactory>().CreateLogger("SampleHost.Config");
+        var session = host.Services.GetRequiredService<Session>();
+
+        await host.StartAsync();
+
+        foreach (var descriptor in descriptors)
+        {
+            var result = await session.StartAsync(descriptor).ConfigureAwait(false);
+            if (result.Succeeded)
+            {
+                logger.LogInformation("会话 {Id} 已启动，通道：{Channels}",
+                    descriptor.SessionId, string.Join(",", descriptor.Channels.Select(c => c.ChannelId)));
+            }
+            else
+            {
+                logger.LogError("会话 {Id} 启动失败：{Issues}", descriptor.SessionId, result.Describe());
+            }
+        }
+
+        if (session.State != RunState.Running)
+        {
+            Console.Error.WriteLine("没有任何会话启动成功，退出。");
+            await host.StopAsync().ConfigureAwait(false);
+            return 2;
+        }
+
+        Console.WriteLine("配置已加载，按 Ctrl+C 退出。");
+        var stop = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Console.CancelKeyPress += (_, e) =>
+        {
+            e.Cancel = true;
+            stop.TrySetResult(true);
+        };
+        await stop.Task.ConfigureAwait(false);
+
+        await host.StopAsync().ConfigureAwait(false);
+        Console.WriteLine("已停止。");
+        return 0;
+    }
+
+    /// <summary>
+    /// 读取配置文件：顶层有 graph/sessions 视为编排文档（只取 sessions），
+    /// 否则按纯会话文件解析。免去用户手工裁剪格式。
+    /// </summary>
+    internal static async ValueTask<List<SessionDescriptor>> LoadDescriptorsAsync(string path)
+    {
+        var json = await File.ReadAllTextAsync(path).ConfigureAwait(false);
+
+        using var probe = System.Text.Json.JsonDocument.Parse(json);
+        var root = probe.RootElement;
+
+        if (root.ValueKind == System.Text.Json.JsonValueKind.Object)
+        {
+            var isDocument = root.TryGetProperty("graph", out _) || root.TryGetProperty("Graph", out _) ||
+                             root.TryGetProperty("sessions", out _) || root.TryGetProperty("Sessions", out _);
+            if (isDocument)
+            {
+                // 没有 sessions 说明保存时图未编译通过，无法直接启动。
+                if ((root.TryGetProperty("sessions", out var se) || root.TryGetProperty("Sessions", out se)) &&
+                    se.ValueKind == System.Text.Json.JsonValueKind.Array)
+                {
+                    var parsed = System.Text.Json.JsonSerializer.Deserialize(
+                        se.GetRawText(), SessionJsonContext.Default.SessionDescriptorArray);
+                    return parsed is null ? [] : [.. parsed];
+                }
+
+                return [];
+            }
+        }
+
+        var file = System.Text.Json.JsonSerializer.Deserialize(json, SessionJsonContext.Default.SessionFileConfig);
+        return file is null ? [] : [.. file.Sessions];
+    }
+
+    private static string? GetArg(string[] args, string name)
+    {
+        for (var i = 0; i < args.Length - 1; i++)
+        {
+            if (args[i] == name)
+            {
+                return args[i + 1];
+            }
+        }
+
+        return null;
+    }
+
 }
 
 /// <summary>把会话事件桥接到 <see cref="ILogger"/>，演示观测接入方式。</summary>

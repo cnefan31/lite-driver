@@ -339,8 +339,15 @@ dotnet run --project samples/LiteDriver.Orchestration.Sample -- --port 8099
 在页面上拖拽「协议 / 客户端 / 服务端」节点、连线、改参数，点「保存并应用」即热生效，**后端无需重启**。
 
 **编排结果可保存成配置文件**：点「导出配置」得到 JSON（含画布与运行配置），
-可纳入版本库；「导入配置」选文件即恢复画布并应用。导出的 `sessions` 是标准
-`SessionDescriptor`，也能脱离编排服务直接用 `StartFromJsonAsync` 启动。
+可纳入版本库；「导入配置」选文件即恢复画布并应用。
+
+导出的文件可直接拿去部署——示例宿主内置 `--config`：
+
+```bash
+dotnet run --project samples/LiteDriver.SampleHost -- --config line-a.json
+```
+
+它同时认编排文档与纯会话文件，配置为空或非法时以非零码退出，不会带病启动。
 
 - **每个节点独立**：各自带输入/输出，承接上游、向下游输出；连线只表达数据流，不表达绑定
 - **设备双向**：`out` 输出设备上报，`tx` 接收上游消息并写入 socket；页面支持「调试直发」

@@ -293,3 +293,38 @@ jobs:
           grep -q "重连成功" sample.log
           grep -q "SessionStopped" sample.log
           grep -q "已停机" sample.log
+
+      - name: 用配置文件启动（部署形态）
+        run: |
+          set -e
+          # 编排导出的文档与纯会话文件都能直接部署。
+          cat > /tmp/deploy.json <<'JSON'
+          {
+            "sessions": [
+              {
+                "sessionId": "cfg-deploy",
+                "kindId": "length-prefix",
+                "channels": [
+                  { "channelId": "listen", "direction": "Server", "host": "127.0.0.1", "port": 0 }
+                ]
+              }
+            ]
+          }
+          JSON
+
+          timeout 15 dotnet samples/LiteDriver.SampleHost/bin/Release/net10.0/LiteDriver.SampleHost.dll \
+            --config /tmp/deploy.json > cfg.log 2>&1 || true
+          cat cfg.log
+          grep -q "已启动" cfg.log
+          grep -q "配置已加载" cfg.log
+
+      - name: 配置文件非法时以非零码退出
+        run: |
+          set -e
+          echo '{"sessions":[]}' > /tmp/empty.json
+          if dotnet samples/LiteDriver.SampleHost/bin/Release/net10.0/LiteDriver.SampleHost.dll \
+               --config /tmp/empty.json > /dev/null 2>&1; then
+            echo "::error::空配置应当以非零码退出"
+            exit 1
+          fi
+          echo "空配置正确拒绝启动"

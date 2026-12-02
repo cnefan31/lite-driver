@@ -21,4 +21,9 @@
     <PackageReference Include="Microsoft.Extensions.Logging.Console" Version="10.0.0" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- 让测试工程可以验证配置文件加载这条部署路径 -->
+    <InternalsVisibleTo Include="LiteDriver.Tests" />
+  </ItemGroup>
+
 </Project>

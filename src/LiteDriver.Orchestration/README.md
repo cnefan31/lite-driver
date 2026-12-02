@@ -284,7 +284,14 @@ curl -s 'http://127.0.0.1:8110/api/export?name=line-a' -o line-a.json
 dotnet run --project samples/LiteDriver.Orchestration.Sample -- --graph line-a.json
 ```
 
-导出的 `sessions` 是标准 `SessionDescriptor`，因此**可以脱离编排服务**直接跑：
+导出的 `sessions` 是标准 `SessionDescriptor`，因此**可以脱离编排服务**直接跑。
+示例宿主内置 `--config` 模式，同时认编排文档与纯会话文件：
+
+```bash
+dotnet run --project samples/LiteDriver.SampleHost -- --config line-a.json
+```
+
+也可在自己的程序里加载：
 
 ```csharp
 var doc = await OrchestrationDocument.LoadAsync("line-a.json");
