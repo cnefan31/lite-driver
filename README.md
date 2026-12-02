@@ -223,6 +223,10 @@ await session.StartAsync(new SessionDescriptor
 // 发送走默认写通道，不必每次指定
 await session.SendMessageAsync(PayloadMessage.From(new TextMessage("setpoint=42")));
 
+// 收到的上报由 OnMessage 回调送达（ChannelId 区分来源）。
+// 注意：配置了 OnMessage 后不能再调 ReceiveAsync / GetInboundSessions——
+// 两者争抢同一队列会静默丢消息，库会直接抛异常。
+
 // 收到的上报由 OnMessage 回调送达，可用 ChannelId 区分来源
 // await session.SendMessageAsync("report", msg, ct) 可显式指定通道
 ```

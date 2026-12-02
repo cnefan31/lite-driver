@@ -203,6 +203,11 @@ private static async ValueTask HandleAsync(SessionMessage message, CancellationT
 
 ### 收消息：拉取
 
+> **回调与拉取互斥**：入站帧只有一条消费链路。配置了 `OnMessage` 之后，
+> `ReceiveAsync` 与 `GetInboundSessions` 会抛 `InvalidOperationException`——
+> 两者并存会争抢同一个队列，导致消息随机落到其中一方而另一方永远收不到。
+> 这种静默丢消息比直接报错更难排查，故显式拒绝。
+
 不使用回调时也可以自己控制读取节奏：
 
 | 方法 | 说明 |

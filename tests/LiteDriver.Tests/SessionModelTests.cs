@@ -598,4 +598,71 @@ public sealed class SessionModelTests
         // 异常应被记为 ObserverFault，而不是静默吞掉。
         Assert.True(metrics.CountOf(SessionEventKind.ObserverFault) >= 1, "回调异常应记 ObserverFault");
     }
+
+    [Fact]
+    public async Task Should_RejectPullApisWhenCallbackConfigured()
+    {
+        // 回调与拉取争抢同一队列会导致静默丢消息，必须显式拒绝而不是让业务踩坑。
+        await using var session = NewSession(handler: static (_, _) => ValueTask.CompletedTask);
+
+        await session.StartAsync(new SessionDescriptor
+        {
+            SessionId = "mix",
+            KindId = "line-lp",
+            Channels =
+            [
+                new ChannelDescriptor
+                {
+                    ChannelId = "report", Direction = ChannelDirection.Server, Host = "127.0.0.1", Port = 0
+                }
+            ]
+        });
+
+        var pull = await Assert.ThrowsAsync<InvalidOperationException>(
+            async () => await session.ReceiveAsync("report", TimeSpan.FromMilliseconds(50)));
+        Assert.Contains("OnMessage", pull.Message);
+
+        var handles = Assert.Throws<InvalidOperationException>(
+            () => session.GetInboundSessions("report"));
+        Assert.Contains("OnMessage", handles.Message);
+    }
+
+    [Fact]
+    public async Task Should_AllowPullApisWithoutCallback()
+    {
+        // 未配置回调时，拉取路径必须正常工作。
+        await using var session = NewSession();
+
+        await session.StartAsync(new SessionDescriptor
+        {
+            SessionId = "pull",
+            KindId = "line-lp",
+            Channels =
+            [
+                new ChannelDescriptor
+                {
+                    ChannelId = "report", Direction = ChannelDirection.Server, Host = "127.0.0.1", Port = 0
+                }
+            ]
+        });
+
+        var port = session.GetBoundPort("report");
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, port);
+
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (DateTime.UtcNow < deadline && session.GetConnectionCount("report") == 0)
+        {
+            await Task.Delay(20);
+        }
+
+        var stream = client.GetStream();
+        await stream.WriteAsync(new byte[] { 0, 4, (byte)'P', (byte)'I', (byte)'N', (byte)'G' });
+        await stream.FlushAsync();
+
+        using var frame = await session.ReceiveAsync("report", TimeSpan.FromSeconds(10));
+        Assert.NotNull(frame);
+        Assert.Equal("PING", Encoding.ASCII.GetString(frame!.Payload.Span[2..]));
+        Assert.Single(session.GetInboundSessions("report"));
+    }
 }

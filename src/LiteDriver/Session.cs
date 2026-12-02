@@ -371,6 +371,8 @@ public sealed class Session : IAsyncDisposable, IDisposable
         TimeSpan? timeout = null,
         CancellationToken cancellationToken = default)
     {
+        ThrowIfCallbackConfigured("ReceiveAsync");
+
         if (!_servers.TryGetValue(channelId, out var server))
         {
             return null;
@@ -407,8 +409,29 @@ public sealed class Session : IAsyncDisposable, IDisposable
     /// 取某服务端通道当前的活动连接句柄，用于不走回调、自己驱动读取节奏的场景。
     /// 客户端通道返回空数组。
     /// </summary>
-    public IReadOnlyList<InboundSessionHandle> GetInboundSessions(string channelId) =>
-        _servers.TryGetValue(channelId, out var server) ? server.SnapshotHandles() : [];
+    /// <exception cref="InvalidOperationException">
+    /// 已通过 <c>OnMessage</c> 配置了回调——两种消费方式会争抢同一队列。
+    /// </exception>
+    public IReadOnlyList<InboundSessionHandle> GetInboundSessions(string channelId)
+    {
+        ThrowIfCallbackConfigured("GetInboundSessions");
+        return _servers.TryGetValue(channelId, out var server) ? server.SnapshotHandles() : [];
+    }
+
+    /// <summary>
+    /// 入站帧只有一条消费链路：要么由 <c>OnMessage</c> 回调统一投递，要么由业务主动拉取。
+    /// 两者并存会争抢同一个队列，导致消息随机落到其中一方而另一方永远收不到——
+    /// 这种静默丢消息比直接报错更难排查，故显式拒绝。
+    /// </summary>
+    private void ThrowIfCallbackConfigured(string operation)
+    {
+        if (_handler is not null)
+        {
+            throw new InvalidOperationException(
+                $"已配置 OnMessage 回调，不能再使用 {operation} 拉取入站帧；" +
+                "回调与拉取会争抢同一队列。请二选一。");
+        }
+    }
 
     /// <summary>某通道当前的连接数（服务端通道为活动连接数，客户端通道为 0 或 1）。</summary>
     public int GetConnectionCount(string channelId)
