@@ -227,6 +227,11 @@ public sealed class OrchestrationEngine : IAsyncDisposable, INodeTypeCatalogView
             // 「端口变化」而重建，实际端口随之漂移。
             WriteBackBoundPorts(graph);
 
+            // 端口回写会改变图，但签名此前是按「回写前的描述」记的（port=0）。
+            // 若不同步刷新，用户再点一次「保存并应用」就会因 port 从 0 变成实际端口
+            // 而被判成 updated，白白重建连接。这里按回写后的描述重算签名。
+            RefreshSignatures(graph, desired);
+
             var snapshot = graph.Clone();
 
             lock (_events)
@@ -317,6 +322,33 @@ public sealed class OrchestrationEngine : IAsyncDisposable, INodeTypeCatalogView
     /// <summary>读取编译预览：不应用，只返回编译问题，供前端「校验」按钮使用。</summary>
     public CompileResult Validate(OrchestrationGraph graph) =>
         GraphCompiler.Compile(graph, [.. _protocolMap.Keys], _nodeTypes, this);
+
+    /// <summary>
+    /// 把当前生效配置的签名按「已回写端口」重算一遍。
+    /// 只更新签名，不触碰连接——目的是让下一次应用的比对基准与图保持一致。
+    /// </summary>
+    private void RefreshSignatures(OrchestrationGraph graph, IReadOnlyList<SessionDescriptor> applied)
+    {
+        foreach (var descriptor in applied)
+        {
+            // 用图中回写后的端口覆盖描述里的临时端口。
+            var node = graph.Nodes.FirstOrDefault(n =>
+                string.Equals(n.Id, descriptor.SessionId, StringComparison.Ordinal));
+            if (node is not null && node.NodeType == "server" &&
+                int.TryParse(node.Get("port"), out var bound) && bound > 0)
+            {
+                foreach (var channel in descriptor.Channels)
+                {
+                    if (channel.Direction == ChannelDirection.Server)
+                    {
+                        channel.Port = bound;
+                    }
+                }
+            }
+
+            _sessionSignatures[descriptor.SessionId] = SignatureOf(descriptor);
+        }
+    }
 
     /// <summary>
     /// 算出一个 Session 描述的稳定签名：协议、编解码器与全部通道参数都参与，

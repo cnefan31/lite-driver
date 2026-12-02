@@ -107,7 +107,7 @@ public sealed class ChannelDescriptor : IJsonOnDeserialized
     public string Host { get; init; } = "0.0.0.0";
 
     /// <summary>监听端口（仅 Server 方向）；0 表示由系统分配。</summary>
-    public int Port { get; init; }
+    public int Port { get; set; }
 
     /// <summary>listen backlog（仅 Server 方向）。</summary>
     public int Backlog { get; set; } = 32;
