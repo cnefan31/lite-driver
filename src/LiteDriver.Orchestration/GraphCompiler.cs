@@ -245,7 +245,7 @@ public static class GraphCompiler
         return BuildConfig(graph, types, knownKinds, effectiveEdges, issues);
     }
 
-    /// <summary>默认节点类型目录（六个内置类型）。</summary>
+    /// <summary>默认节点类型目录（八个内置类型，其中 placeholder 仅作布局代理）。</summary>
     public static NodeTypeCatalog DefaultNodeTypes() => new NodeTypeCatalog()
         .Register(new BuiltInNodeTypes.ClientType())
         .Register(new BuiltInNodeTypes.DecoderType())

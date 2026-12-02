@@ -53,7 +53,7 @@ public sealed class OrchestrationEngine : IAsyncDisposable, INodeTypeCatalogView
     /// <param name="transforms">变换器（可选，供 transform 节点选择）。</param>
     /// <param name="handlers">处理器（可选，供 handler 节点选择）。</param>
     /// <param name="sinks">出口（可选，供 sink 节点选择）。</param>
-    /// <param name="nodeTypes">自定义节点类型目录；为 null 时使用六个内置类型。</param>
+    /// <param name="nodeTypes">自定义节点类型目录；为 null 时使用八个内置类型。</param>
     public OrchestrationEngine(
         IEnumerable<ProtocolRegistration> protocols,
         IEnumerable<CodecRegistration>? codecs = null,
