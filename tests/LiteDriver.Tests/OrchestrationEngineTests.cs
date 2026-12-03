@@ -1,4 +1,5 @@
 using System.Net;
+using System.Text;
 using System.Net.Sockets;
 using LiteDriver.Configuration;
 using LiteDriver.Orchestration;
@@ -235,14 +236,17 @@ public sealed class OrchestrationEngineTests
     }
 
     /// <summary>最小 codec：把帧载荷按 UTF-8 当作文本，供图编译通过即可。</summary>
-    private sealed class PassThroughTextCodec : IPayloadCodec
+    private sealed class PassThroughTextCodec : IPayloadCodec, ITextPayloadCodec
     {
         public PassThroughTextCodec(PayloadCodecContext ctx) => _ = ctx;
 
         public string CodecId => "text";
 
+        // length-prefix 协议：前 2 字节是长度前缀，业务载荷在其后。
         public PayloadMessage Decode(ReadOnlySpan<byte> frame) =>
-            PayloadMessage.From(new TextPayload(System.Text.Encoding.UTF8.GetString(frame)), "text");
+            PayloadMessage.From(
+                new TextPayload(System.Text.Encoding.UTF8.GetString(frame.Length > 2 ? frame[2..] : default)),
+                "text");
 
         public void Encode(PayloadMessage message, System.Buffers.IBufferWriter<byte> writer)
         {
@@ -250,10 +254,17 @@ public sealed class OrchestrationEngineTests
             bytes.CopyTo(writer.GetSpan(bytes.Length));
             writer.Advance(bytes.Length);
         }
+
+        // 编排链路把文本还原成消息时用到；缺了它编码阶段拿不到内容。
+        public PayloadMessage FromText(string text) => PayloadMessage.From(new TextPayload(text), "text");
     }
 
-    /// <summary>测试用文本载荷。</summary>
-    public sealed record TextPayload(string Text);
+    /// <summary>测试用文本载荷，实现文本提供者让编排链路能读写真实内容。</summary>
+    public sealed record TextPayload(string Text) : IFlowTextProvider
+    {
+        /// <inheritdoc />
+        public string FlowText => Text;
+    }
 
     [Fact]
     public async Task Should_PassNodeKindSettingsIntoSession()
@@ -330,5 +341,261 @@ public sealed class OrchestrationEngineTests
         var descriptor = Assert.Single(engine.ExportDocument("c").Sessions!);
         // 图上没填 prefixBytes，就不该生成 KindSettings。
         Assert.Null(descriptor.KindSettings);
+    }
+
+    /// <summary>
+    /// 发一帧到服务端节点，返回写回的字节。用于验证数据流是否真的执行。
+    /// </summary>
+    private static async Task<byte[]> SendAndReadBackAsync(OrchestrationEngine engine, byte[] payload)
+    {
+        var port = GetBoundPort(engine);
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, port);
+
+        // 先等服务端接收连接，再发帧——否则回写可能撞上 no-active-connection。
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (DateTime.UtcNow < deadline && engine.Status().InboundSessions == 0)
+        {
+            await Task.Delay(20);
+        }
+
+        var stream = client.GetStream();
+        var frame = new byte[2 + payload.Length];
+        frame[0] = (byte)(payload.Length >> 8);
+        frame[1] = (byte)payload.Length;
+        payload.CopyTo(frame, 2);
+        await stream.WriteAsync(frame);
+        await stream.FlushAsync();
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var header = new byte[2];
+        await stream.ReadExactlyAsync(header, cts.Token);
+        var length = (header[0] << 8) | header[1];
+        var body = new byte[length];
+        await stream.ReadExactlyAsync(body, cts.Token);
+        return body;
+    }
+
+    /// <summary>构造 服务端 → 解码器 → [中间节点] → 编码器 → 服务端.tx 的图。</summary>
+    private static OrchestrationGraph LoopGraph(GraphNode? middle, string middleOutPort = "ok")
+    {
+        var nodes = new List<GraphNode>
+        {
+            new()
+            {
+                Id = "srv", NodeType = "server", Label = "服务端",
+                Settings = new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    ["kindId"] = "length-prefix", ["host"] = "127.0.0.1", ["port"] = "0", ["maxSessions"] = "4"
+                }
+            },
+            new()
+            {
+                Id = "dec", NodeType = "decoder", Label = "解码",
+                Settings = new Dictionary<string, string>(StringComparer.Ordinal) { ["codecId"] = "text" }
+            },
+            new()
+            {
+                Id = "enc", NodeType = "encoder", Label = "编码",
+                Settings = new Dictionary<string, string>(StringComparer.Ordinal) { ["codecId"] = "text" }
+            }
+        };
+
+        var edges = new List<GraphEdge>
+        {
+            new() { Id = "e1", From = "srv", FromPort = "out", To = "dec", ToPort = "in" },
+            new() { Id = "e4", From = "enc", FromPort = "out", To = "srv", ToPort = "tx" }
+        };
+
+        if (middle is null)
+        {
+            edges.Add(new GraphEdge { Id = "e2", From = "dec", FromPort = "out", To = "enc", ToPort = "in" });
+        }
+        else
+        {
+            nodes.Add(middle);
+            edges.Add(new GraphEdge { Id = "e2", From = "dec", FromPort = "out", To = middle.Id, ToPort = "in" });
+            edges.Add(new GraphEdge
+            {
+                Id = "e3", From = middle.Id, FromPort = middleOutPort, To = "enc", ToPort = "in"
+            });
+        }
+
+        return new OrchestrationGraph { Nodes = nodes, Edges = edges };
+    }
+
+    private static OrchestrationEngine FlowEngine(
+        ComponentRegistration? transform = null,
+        ComponentRegistration? handler = null,
+        ComponentRegistration? sink = null) =>
+        new(
+            [
+                new ProtocolRegistration(
+                    "length-prefix", "长度前缀", "可配",
+                    [],
+                    static ctx => new LengthPrefixKind(ctx),
+                    LengthPrefixKind.ValidateSettings)
+            ],
+            codecs: [new CodecRegistration("text", "文本", "UTF-8", static ctx => new PassThroughTextCodec(ctx))],
+            transforms: transform is null ? [] : [transform],
+            handlers: handler is null ? [] : [handler],
+            sinks: sink is null ? [] : [sink]);
+
+    [Fact]
+    public async Task Should_ExecuteTransformNode()
+    {
+        // 变换节点必须真的执行，否则图是装饰。
+        await using var engine = FlowEngine(transform: new ComponentRegistration(
+            "upper", "转大写", "测试",
+            Transform: static ctx =>
+            {
+                ctx.Text = ctx.Text.ToUpperInvariant();
+                return ValueTask.CompletedTask;
+            }));
+
+        var middle = new GraphNode
+        {
+            Id = "tr", NodeType = "transform", Label = "变换",
+            Settings = new Dictionary<string, string>(StringComparer.Ordinal) { ["transformId"] = "upper" }
+        };
+
+        var report = await engine.ApplyAsync(LoopGraph(middle, "out"));
+        Assert.True(report.Ok, string.Join("；", report.Issues.Select(i => i.Message)));
+
+        var body = await SendAndReadBackAsync(engine, Encoding.ASCII.GetBytes("hello"));
+        Assert.Equal("HELLO", Encoding.ASCII.GetString(body));
+    }
+
+    [Fact]
+    public async Task Should_ExecuteHandlerAndUseItsVerdict()
+    {
+        // 处理器返回失败时，消息必须沿 fail 输出，而不是 ok。
+        await using var engine = FlowEngine(handler: new ComponentRegistration(
+            "reject", "标记失败", "测试",
+            Handler: static ctx => ValueTask.FromResult(FlowResult.Fail("rejected:" + ctx.Text))));
+
+        var middle = new GraphNode
+        {
+            Id = "h", NodeType = "handler", Label = "处理",
+            Settings = new Dictionary<string, string>(StringComparer.Ordinal) { ["handlerId"] = "reject" }
+        };
+
+        var report = await engine.ApplyAsync(LoopGraph(middle, "fail"));
+        Assert.True(report.Ok, string.Join("；", report.Issues.Select(i => i.Message)));
+
+        var body = await SendAndReadBackAsync(engine, Encoding.ASCII.GetBytes("x"));
+        Assert.Equal("rejected:x", Encoding.ASCII.GetString(body));
+    }
+
+    [Fact]
+    public async Task Should_ExecuteSinkNodeAndStopLink()
+    {
+        // 出口节点必须被调用，且是链路终点。
+        var received = new List<string>();
+        await using var engine = FlowEngine(sink: new ComponentRegistration(
+            "memory", "内存", "测试",
+            Sink: ctx =>
+            {
+                lock (received)
+                {
+                    received.Add(ctx.Text);
+                }
+
+                return ValueTask.CompletedTask;
+            }));
+
+        var graph = new OrchestrationGraph
+        {
+            Nodes =
+            [
+                new()
+                {
+                    Id = "srv", NodeType = "server", Label = "服务端",
+                    Settings = new Dictionary<string, string>(StringComparer.Ordinal)
+                    {
+                        ["kindId"] = "length-prefix", ["host"] = "127.0.0.1", ["port"] = "0", ["maxSessions"] = "4"
+                    }
+                },
+                new()
+                {
+                    Id = "dec", NodeType = "decoder", Label = "解码",
+                    Settings = new Dictionary<string, string>(StringComparer.Ordinal) { ["codecId"] = "text" }
+                },
+                new()
+                {
+                    Id = "snk", NodeType = "sink", Label = "出口",
+                    Settings = new Dictionary<string, string>(StringComparer.Ordinal) { ["sinkId"] = "memory" }
+                }
+            ],
+            Edges =
+            [
+                new() { Id = "e1", From = "srv", FromPort = "out", To = "dec", ToPort = "in" },
+                new() { Id = "e2", From = "dec", FromPort = "out", To = "snk", ToPort = "in" }
+            ]
+        };
+
+        var report = await engine.ApplyAsync(graph);
+        Assert.True(report.Ok, string.Join("；", report.Issues.Select(i => i.Message)));
+
+        var port = GetBoundPort(engine);
+        using var client = new TcpClient();
+        await client.ConnectAsync(IPAddress.Loopback, port);
+        var stream = client.GetStream();
+        var payload = Encoding.ASCII.GetBytes("sink-me");
+        var frame = new byte[2 + payload.Length];
+        frame[0] = (byte)(payload.Length >> 8);
+        frame[1] = (byte)payload.Length;
+        payload.CopyTo(frame, 2);
+        await stream.WriteAsync(frame);
+
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (DateTime.UtcNow < deadline)
+        {
+            lock (received)
+            {
+                if (received.Count > 0)
+                {
+                    break;
+                }
+            }
+
+            await Task.Delay(20);
+        }
+
+        lock (received)
+        {
+            Assert.Contains("sink-me", received);
+        }
+    }
+
+    [Fact]
+    public async Task Should_NotDoubleFrameWhenEncoding()
+    {
+        // encoder 产出纯载荷，写回时由分帧器统一加头，不能出现两层前缀。
+        await using var engine = FlowEngine();
+        var report = await engine.ApplyAsync(LoopGraph(middle: null));
+        Assert.True(report.Ok);
+
+        var body = await SendAndReadBackAsync(engine, Encoding.ASCII.GetBytes("abc"));
+        // 回写内容应正好是原文，长度由分帧器加的那一层决定。
+        Assert.Equal("abc", Encoding.ASCII.GetString(body));
+    }
+
+    [Fact]
+    public async Task Should_SkipComponentWithoutDelegateAndKeepLinkAlive()
+    {
+        // 只给 id 不给委托的组件：跳过但不中断链路。
+        await using var engine = FlowEngine(transform: new ComponentRegistration("noop", "空壳", "无委托"));
+        var middle = new GraphNode
+        {
+            Id = "tr", NodeType = "transform", Label = "变换",
+            Settings = new Dictionary<string, string>(StringComparer.Ordinal) { ["transformId"] = "noop" }
+        };
+
+        var report = await engine.ApplyAsync(LoopGraph(middle, "out"));
+        Assert.True(report.Ok);
+
+        var body = await SendAndReadBackAsync(engine, Encoding.ASCII.GetBytes("pass"));
+        Assert.Equal("pass", Encoding.ASCII.GetString(body));
     }
 }

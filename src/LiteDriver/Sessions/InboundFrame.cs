@@ -91,6 +91,44 @@ public readonly struct InboundSessionHandle
     }
 
     /// <summary>
+    /// 向该入站会话写一段<b>纯载荷</b>：由会话自己的分帧器加协议头后写出。
+    /// <para>
+    /// 与 <see cref="TrySendFrameAsync"/> 的分工：那个方法把调用方给的数据当作
+    /// 完整帧直接写出；本方法把它当作载荷，缺的头由分帧器补——用于编排链路
+    /// 已经产出纯载荷的场景，避免双重加头。
+    /// </para>
+    /// </summary>
+    public async ValueTask<bool> TrySendPayloadAsync(
+        ReadOnlyMemory<byte> payload,
+        CancellationToken cancellationToken = default)
+    {
+        if (_runner is null)
+        {
+            return false;
+        }
+
+        if (!_runner.TryEnqueue(payload.Span, out var sent))
+        {
+            return false;
+        }
+
+        if (sent is null)
+        {
+            return true;
+        }
+
+        try
+        {
+            await sent.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+            return true;
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or TimeoutException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
     /// 向该入站会话写一帧原始载荷；失败返回 <c>false</c> 而不抛异常。
     /// 供「广播回写」这类需要逐连接容错的场景使用。
     /// </summary>

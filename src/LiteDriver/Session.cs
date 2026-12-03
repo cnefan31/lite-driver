@@ -277,6 +277,56 @@ public sealed class Session : IAsyncDisposable, IDisposable
     }
 
     /// <summary>
+    /// 沿指定通道发一段<b>纯载荷</b>：由该通道的协议分帧器加头后写出。
+    /// <para>
+    /// 与 <c>SendFrameAsync(channelId, payload)</c> 的区别：后者要求调用方给的就是完整帧，
+    /// 原样写出；本方法把数据当作载荷，缺的协议头由分帧器补。
+    /// 编排链路在 encoder 节点产出纯载荷后用它回写，避免双重加头。
+    /// </para>
+    /// </summary>
+    public async ValueTask<SendResult> SendPayloadAsync(
+        string channelId,
+        ReadOnlyMemory<byte> payload,
+        CancellationToken cancellationToken = default)
+    {
+        if (_servers.TryGetValue(channelId, out var server))
+        {
+            var handles = server.SnapshotHandles();
+            if (handles.Length == 0)
+            {
+                return SendResult.Fail("no-active-connection");
+            }
+
+            var written = 0;
+            foreach (var handle in handles)
+            {
+                if (await handle.TrySendPayloadAsync(payload, cancellationToken).ConfigureAwait(false))
+                {
+                    written++;
+                }
+            }
+
+            return written > 0 ? SendResult.Ok(payload.Length) : SendResult.Fail("write-failed");
+        }
+
+        var client = ResolveWritable(channelId, out var error);
+        if (client is null)
+        {
+            return SendResult.Fail(error!);
+        }
+
+        try
+        {
+            await client.SendPayloadAsync(payload, cancellationToken).ConfigureAwait(false);
+            return SendResult.Ok(payload.Length);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or TimeoutException)
+        {
+            return SendResult.Fail(ex.Message);
+        }
+    }
+
+    /// <summary>
     /// 沿指定通道发一帧原始载荷。
     /// <para>
     /// 服务端通道同样可写：写入会广播给该通道当前的全部活动连接，

@@ -564,6 +564,29 @@ internal sealed class ClientChannel : IAsyncDisposable
     /// 沿当前连接发一条业务消息：先用本设备配置的 <c>codecId</c> 编码，再分帧写出。
     /// 返回 <see cref="SendResult"/>，不抛异常，便于批量下发时逐条判定。
     /// </summary>
+    /// <summary>
+    /// 发送一段纯载荷：由本通道协议的分帧器加头后写出。
+    /// 与 <see cref="SendAsync"/> 的区别是后者要求传入完整帧、原样写出。
+    /// </summary>
+    public async ValueTask SendPayloadAsync(ReadOnlyMemory<byte> payload, CancellationToken ct)
+    {
+        var runner = Volatile.Read(ref _current);
+        if (runner is null || State != LinkState.Ready)
+        {
+            throw new InvalidOperationException($"设备 '{_channel.ChannelId}' 当前不可写：{State}");
+        }
+
+        if (!runner.TryEnqueue(payload.Span, out var sent))
+        {
+            throw new InvalidOperationException($"设备 '{_channel.ChannelId}' 写队列已满");
+        }
+
+        if (sent is not null)
+        {
+            await sent.Task.WaitAsync(ct).ConfigureAwait(false);
+        }
+    }
+
     public async ValueTask<SendResult> SendMessageAsync(
         Protocol.PayloadMessage message,
         CancellationToken ct)

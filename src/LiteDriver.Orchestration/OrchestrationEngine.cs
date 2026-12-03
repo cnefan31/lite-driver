@@ -13,8 +13,93 @@ public sealed record CodecRegistration(
     Func<PayloadCodecContext, IPayloadCodec> Factory,
     PayloadCodecSettingsValidator? Validator = null);
 
-/// <summary>宿主注册的变换器 / 处理器 / 出口，仅用于编排页面选择与校验存在性。</summary>
-public sealed record ComponentRegistration(string Id, string DisplayName, string Description);
+/// <summary>
+/// 消息在编排链路里流转时携带的上下文。
+/// <para>
+/// <see cref="Text"/> 是供变换器与处理器读写的统一表示：多数工业协议的业务载荷
+/// 本质是文本或可打印字节，用文本能让组件实现不必知道具体 codec 的消息类型。
+/// 组件改 <see cref="Text"/> 即可改变下游收到的内容。
+/// </para>
+/// </summary>
+public sealed class FlowContext
+{
+    /// <summary>当前节点 id。</summary>
+    public required string NodeId { get; init; }
+
+    /// <summary>节点上配置的组件 id（transformId / handlerId / sinkId）。</summary>
+    public required string ComponentId { get; init; }
+
+    /// <summary>节点上 <c>expression</c> / <c>target</c> 之类的自由参数。</summary>
+    public string Parameter { get; init; } = "";
+
+    /// <summary>消息的可编辑文本表示，组件改写它即可改变下游内容。</summary>
+    public string Text { get; set; } = "";
+
+    /// <summary>来源通道 id（即设备节点会话 id），便于组件区分来源。</summary>
+    public string ChannelId { get; init; } = "";
+
+    /// <summary>取消令牌。</summary>
+    public CancellationToken CancellationToken { get; init; }
+}
+
+/// <summary>
+/// 可选扩展：codec 的消息类型实现本接口，向编排链路暴露可编辑的文本表示。
+/// <para>
+/// 编排的变换器与处理器以文本为统一表示。消息类型若是自定义 record 包一层字符串，
+/// 实现本接口即可让链路读到真实内容，而不是拿到默认的 <c>ToString()</c>。
+/// 引擎不使用反射，因此必须显式实现，不能靠属性名约定。
+/// </para>
+/// </summary>
+public interface IFlowTextProvider
+{
+    /// <summary>消息的可编辑文本表示。</summary>
+    string FlowText { get; }
+}
+
+/// <summary>处理器的处理结论，决定消息走哪个输出端口。</summary>
+public enum FlowVerdict
+{
+    /// <summary>成功，沿 <c>ok</c> 输出继续。</summary>
+    Ok,
+
+    /// <summary>可重试，沿 <c>retry</c> 输出。</summary>
+    Retry,
+
+    /// <summary>失败，沿 <c>fail</c> 输出。</summary>
+    Fail
+}
+
+/// <summary>处理器返回结果。</summary>
+public readonly record struct FlowResult(FlowVerdict Verdict, string? Text)
+{
+    /// <summary>成功，并可选改写内容。</summary>
+    public static FlowResult Ok(string? text = null) => new(FlowVerdict.Ok, text);
+
+    /// <summary>可重试。</summary>
+    public static FlowResult Retry(string? text = null) => new(FlowVerdict.Retry, text);
+
+    /// <summary>失败。</summary>
+    public static FlowResult Fail(string? text = null) => new(FlowVerdict.Fail, text);
+}
+
+/// <summary>
+/// 宿主注册的变换器 / 处理器 / 出口。
+/// <para>
+/// 这三类组件都带可执行委托，编排链路在运行时会真正调用它们：
+/// 变换器改写内容，处理器决定走哪个输出端口，出口把消息交给宿主的落地实现。
+/// 只给 id 不给委托时该组件不可执行，链路上遇到会被跳过并记事件。
+/// </para>
+/// </summary>
+public sealed record ComponentRegistration(
+    string Id,
+    string DisplayName,
+    string Description,
+    // 变换器：就地改写 FlowContext.Text。为 null 表示该组件不可执行。
+    Func<FlowContext, ValueTask>? Transform = null,
+    // 处理器：返回结论决定走 ok / retry / fail。为 null 时按 ok 直通。
+    Func<FlowContext, ValueTask<FlowResult>>? Handler = null,
+    // 出口：把消息交给宿主落地（入队、写库、转发等）。为 null 时视为丢弃。
+    Func<FlowContext, ValueTask>? Sink = null);
 
 /// <summary>宿主注册的协议种类。编排引擎据此构造会话并校验 kindSettings。</summary>
 public sealed record ProtocolRegistration(
@@ -435,12 +520,12 @@ public sealed class OrchestrationEngine : IAsyncDisposable, INodeTypeCatalogView
     }
 
     /// <summary>
-    /// 入站帧的自动流转：按图找到这条连接的源节点，沿链路走到下游设备节点的
-    /// <c>tx</c>，把原始帧写回去。这样图里画的链路在运行时真正生效，
-    /// 而不是只有手动调 /api/process 才走数据流。
+    /// 入站帧的完整数据流：帧 → 业务消息 → 各节点处理 → 帧 → 写回下游设备。
     /// <para>
-    /// 逐跳推进规则：设备节点从 <c>out</c> 出发；处理器节点走 <c>ok</c> 输出；
-    /// 解码器/编码器/变换节点都从 <c>out</c> 继续。遇到设备节点即写回并结束。
+    /// 遍历顺序是「按边前进」：每条边的起点节点执行自己的转换，再走到终点。
+    /// 每种节点按自身配置执行：<c>decoder</c> 解帧、<c>transform</c> 改写、
+    /// <c>handler</c> 决定走哪个输出、<c>encoder</c> 编帧、<c>sink</c> 落地。
+    /// 走到设备节点即写回，链路结束。
     /// </para>
     /// </summary>
     private async ValueTask HandleInboundAsync(SessionMessage message, CancellationToken ct)
@@ -453,15 +538,26 @@ public sealed class OrchestrationEngine : IAsyncDisposable, INodeTypeCatalogView
             return;
         }
 
+        var payload = message.Payload;
+        var flowText = "";
+        var isMessage = false;
         var guard = 0;
+
         while (guard++ < 64)
         {
-            // 处理器按成功口走，其余节点按 out 走。
-            var fromPort = current.NodeType == "handler" ? "ok" : "out";
+            // 1) 执行当前节点自己的转换（入口设备节点无需转换）。
+            var (exitPort, stop) = await ApplyNodeAsync(current, message, ct,
+                () => (payload, flowText, isMessage),
+                (p, t, m) => { payload = p; flowText = t; isMessage = m; }).ConfigureAwait(false);
+            if (stop)
+            {
+                return;
+            }
 
+            // 2) 沿该节点的输出端口找下一跳。
             var edge = graph.Edges.FirstOrDefault(e =>
                 string.Equals(e.From, current.Id, StringComparison.Ordinal) &&
-                string.Equals(e.FromPort, fromPort, StringComparison.Ordinal));
+                string.Equals(e.FromPort, exitPort, StringComparison.Ordinal));
             if (edge is null)
             {
                 return;
@@ -473,10 +569,11 @@ public sealed class OrchestrationEngine : IAsyncDisposable, INodeTypeCatalogView
                 return;
             }
 
-            // 走到设备节点：把原始帧写进它的发送通道，闭环结束。
+            // 3) 到设备节点：写回后结束。
             if (next.NodeType is "client" or "server")
             {
-                await ForwardToDeviceAsync(next, message, ct).ConfigureAwait(false);
+                await ForwardToDeviceAsync(next, payload, alreadyFramed: !isMessage && flowText.Length == 0, ct)
+                    .ConfigureAwait(false);
                 return;
             }
 
@@ -484,10 +581,228 @@ public sealed class OrchestrationEngine : IAsyncDisposable, INodeTypeCatalogView
         }
     }
 
-    /// <summary>把入站帧原样写回某个设备节点的发送通道。</summary>
+    /// <summary>
+    /// 执行单个中间节点的转换。
+    /// <paramref name="read"/> 取当前载荷与状态，<paramref name="write"/> 回写更新后的状态。
+    /// 返回该节点的输出端口与是否需要终止链路。
+    /// </summary>
+    private async ValueTask<(string ExitPort, bool Stop)> ApplyNodeAsync(
+        GraphNode node,
+        SessionMessage message,
+        CancellationToken ct,
+        Func<(ReadOnlyMemory<byte> Payload, string Text, bool IsMessage)> read,
+        Action<ReadOnlyMemory<byte>, string, bool> write)
+    {
+        var (payload, flowText, isMessage) = read();
+
+        switch (node.NodeType)
+        {
+            case "decoder":
+            {
+                var codec = ResolveCodec(node, ConnectionDirection.Server);
+                if (codec is not null && !isMessage)
+                {
+                    try
+                    {
+                        flowText = MessageToText(codec.Decode(payload.Span));
+                        isMessage = true;
+                    }
+                    catch (PayloadDecodeException)
+                    {
+                        // 解不开按原始字节继续，链路不断。
+                        flowText = System.Text.Encoding.UTF8.GetString(payload.Span);
+                    }
+                }
+                else
+                {
+                    flowText = System.Text.Encoding.UTF8.GetString(payload.Span);
+                }
+
+                write(payload, flowText, isMessage);
+                return ("out", false);
+            }
+
+            case "transform":
+            {
+                var reg = FindTransform(node.Get("transformId"));
+                if (reg?.Transform is not null)
+                {
+                    var ctx = new FlowContext
+                    {
+                        NodeId = node.Id,
+                        ComponentId = reg.Id,
+                        Parameter = node.Get("expression"),
+                        Text = flowText,
+                        ChannelId = message.ChannelId,
+                        CancellationToken = ct
+                    };
+                    await reg.Transform(ctx).ConfigureAwait(false);
+                    flowText = ctx.Text;
+                }
+
+                write(payload, flowText, isMessage);
+                return ("out", false);
+            }
+
+            case "handler":
+            {
+                var reg = FindHandler(node.Get("handlerId"));
+                var verdict = FlowVerdict.Ok;
+                if (reg?.Handler is not null)
+                {
+                    var ctx = new FlowContext
+                    {
+                        NodeId = node.Id,
+                        ComponentId = reg.Id,
+                        Parameter = node.Get("mode"),
+                        Text = flowText,
+                        ChannelId = message.ChannelId,
+                        CancellationToken = ct
+                    };
+                    var result = await reg.Handler(ctx).ConfigureAwait(false);
+                    verdict = result.Verdict;
+                    flowText = result.Text ?? ctx.Text;
+                }
+
+                write(payload, flowText, isMessage);
+                var port = verdict switch
+                {
+                    FlowVerdict.Retry => "retry",
+                    FlowVerdict.Fail => "fail",
+                    _ => "ok"
+                };
+                return (port, false);
+            }
+
+            case "encoder":
+            {
+                var codec = ResolveCodec(node, ConnectionDirection.Client);
+                if (codec is not null && isMessage)
+                {
+                    var buffer = new System.Buffers.ArrayBufferWriter<byte>();
+                    codec.Encode(TextToMessage(codec, flowText), buffer);
+                    payload = buffer.WrittenSpan.ToArray();
+                }
+                else
+                {
+                    payload = System.Text.Encoding.UTF8.GetBytes(flowText);
+                }
+
+                isMessage = false;
+                write(payload, flowText, isMessage);
+                return ("out", false);
+            }
+
+            case "sink":
+            {
+                var reg = FindSink(node.Get("sinkId"));
+                if (reg?.Sink is not null)
+                {
+                    var ctx = new FlowContext
+                    {
+                        NodeId = node.Id,
+                        ComponentId = reg.Id,
+                        Parameter = node.Get("target"),
+                        Text = flowText,
+                        ChannelId = message.ChannelId,
+                        CancellationToken = ct
+                    };
+                    await reg.Sink(ctx).ConfigureAwait(false);
+                }
+
+                return ("in", true);   // 出口是终点
+            }
+
+            default:
+                // 设备节点与占位等不在此执行。
+                return ("out", false);
+        }
+    }
+
+    /// <summary>按节点自身配置的 codecId 创建编解码器；未配置或未注册返回 null。</summary>
+    private IPayloadCodec? ResolveCodec(GraphNode node, ConnectionDirection direction)
+    {
+        var codecId = node.Get("codecId").Trim();
+        if (codecId.Length == 0)
+        {
+            return null;
+        }
+
+        var reg = _codecs.FirstOrDefault(c => string.Equals(c.CodecId, codecId, StringComparison.Ordinal));
+        if (reg is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            return reg.Factory(PayloadCodecContext.CreateForStandalone(codecId, node.Id, direction));
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// 把 codec 解码出的消息转成可在组件间传递的文本。
+    /// <para>
+    /// codec 的消息类型是任意的，引擎无法强转。优先取字符串（大多数 codec 直接用
+    /// string 承载载荷），其次用 codec 自己的 <see cref="object.ToString"/> 表示。
+    /// </para>
+    /// </summary>
+    private static string MessageToText(PayloadMessage message)
+    {
+        if (!message.HasValue)
+        {
+            return "";
+        }
+
+        // 不用反射（NativeAOT 下不可用）。只认两种编译期可知的形态：
+        // 1) codec 直接用 string 承载载荷；2) 消息类型实现 IFlowTextProvider。
+        var value = message.As<object>();
+        return value switch
+        {
+            null => "",
+            string s => s,
+            IFlowTextProvider provider => provider.FlowText,
+            _ => value.ToString() ?? ""
+        };
+    }
+
+    /// <summary>把组件改写后的文本还原成 codec 能编码的消息。</summary>
+    private static PayloadMessage TextToMessage(IPayloadCodec codec, string text) =>
+        codec is ITextPayloadCodec textCodec
+            ? textCodec.FromText(text)
+            : PayloadMessage.Empty("text");
+
+    private ComponentRegistration? FindTransform(string id) =>
+        string.IsNullOrWhiteSpace(id)
+            ? null
+            : _transforms.FirstOrDefault(t => string.Equals(t.Id, id, StringComparison.Ordinal));
+
+    private ComponentRegistration? FindHandler(string id) =>
+        string.IsNullOrWhiteSpace(id)
+            ? null
+            : _handlers.FirstOrDefault(h => string.Equals(h.Id, id, StringComparison.Ordinal));
+
+    private ComponentRegistration? FindSink(string id) =>
+        string.IsNullOrWhiteSpace(id)
+            ? null
+            : _sinks.FirstOrDefault(s => string.Equals(s.Id, id, StringComparison.Ordinal));
+
+    /// <summary>
+    /// 把当前内容写回某个设备节点的发送通道。
+    /// <para>
+    /// <paramref name="alreadyFramed"/> 为 <c>true</c> 表示载荷已含协议头（未经 encoder
+    /// 改写，直接透传），此时走原始帧写入；否则交给会话的分帧器统一加头，
+    /// 避免双重前缀。
+    /// </para>
+    /// </summary>
     private async ValueTask ForwardToDeviceAsync(
         GraphNode deviceNode,
-        SessionMessage message,
+        ReadOnlyMemory<byte> payload,
+        bool alreadyFramed,
         CancellationToken ct)
     {
         var sessionId = string.IsNullOrWhiteSpace(deviceNode.Get("deviceId"))
@@ -505,7 +820,15 @@ public sealed class OrchestrationEngine : IAsyncDisposable, INodeTypeCatalogView
 
         try
         {
-            var r = await target.SendFrameAsync(sessionId, message.Payload, ct).ConfigureAwait(false);
+            if (alreadyFramed)
+            {
+                await target.SendFrameAsync(sessionId, payload, ct).ConfigureAwait(false);
+            }
+            else
+            {
+                // 纯载荷：让会话按它自己的协议加头后写出。
+                await target.SendPayloadAsync(sessionId, payload, ct).ConfigureAwait(false);
+            }
         }
         catch (Exception)
         {

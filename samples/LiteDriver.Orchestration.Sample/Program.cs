@@ -28,9 +28,61 @@ public static class Program
         await using var engine = new OrchestrationEngine(
             protocols,
             codecs: BuildCodecs(),
-            transforms: [new ComponentRegistration("scale", "数值换算", "乘以系数")],
-            handlers: [new ComponentRegistration("log", "记录日志", "把消息写入事件流")],
-            sinks: [new ComponentRegistration("queue", "内存队列", "送入内存队列")]);
+            // 这三类组件带可执行委托，运行时会被真正调用：
+            // 变换改写内容、处理器决定走哪个输出、出口把消息落地。
+            transforms:
+            [
+                new ComponentRegistration(
+                    "scale", "数值换算", "把文本里的数字乘以系数（参数列填倍数）",
+                    Transform: static ctx =>
+                    {
+                        ctx.Text = NumberScale.Apply(ctx.Text, ctx.Parameter);
+                        return ValueTask.CompletedTask;
+                    }),
+                new ComponentRegistration(
+                    "upper", "转大写", "把文本整体转成大写",
+                    Transform: static ctx =>
+                    {
+                        ctx.Text = ctx.Text.ToUpperInvariant();
+                        return ValueTask.CompletedTask;
+                    })
+            ],
+            handlers:
+            [
+                new ComponentRegistration(
+                    "log", "记录并放行", "记一条日志后按成功输出",
+                    Handler: static ctx =>
+                    {
+                        Console.WriteLine($"[handler] {ctx.ChannelId}/{ctx.NodeId}: {ctx.Text}");
+                        return ValueTask.FromResult(FlowResult.Ok());
+                    }),
+                new ComponentRegistration(
+                    "echo", "回显加前缀", "在内容前加 [echo] 后按成功输出",
+                    Handler: static ctx =>
+                        ValueTask.FromResult(FlowResult.Ok("[echo] " + ctx.Text))),
+                new ComponentRegistration(
+                    "reject", "标记失败", "演示失败分支：结论为失败，消息沿 fail 输出",
+                    Handler: static ctx =>
+                        ValueTask.FromResult(FlowResult.Fail("rejected: " + ctx.Text)))
+            ],
+            sinks:
+            [
+                new ComponentRegistration(
+                    "queue", "内存队列", "把消息放进内存队列（进程内可见，样例不额外开查看端点）",
+                    Sink: static ctx =>
+                    {
+                        MessageQueue.Enqueue(ctx.Text);
+                        Console.WriteLine($"[sink:queue] {ctx.Text}");
+                        return ValueTask.CompletedTask;
+                    }),
+                new ComponentRegistration(
+                    "console", "控制台", "打印到标准输出",
+                    Sink: static ctx =>
+                    {
+                        Console.WriteLine($"[sink] {ctx.Text}");
+                        return ValueTask.CompletedTask;
+                    })
+            ]);
 
         await using var server = new OrchestrationServer(
             engine,
@@ -191,6 +243,51 @@ public static class Program
     ];
 }
 
+/// <summary>样例用的内存队列，供「出口」节点落地消息，便于验证链路真的跑到了终点。</summary>
+/// <summary>把文本里的每个数字乘以系数，用于演示变换节点。</summary>
+internal static class NumberScale
+{
+    /// <summary>返回替换后的文本；系数非法时原样返回。</summary>
+    public static string Apply(string text, string factorText) =>
+        double.TryParse(factorText, System.Globalization.NumberStyles.Float,
+            System.Globalization.CultureInfo.InvariantCulture, out var factor)
+            ? System.Text.RegularExpressions.Regex.Replace(
+                text,
+                @"-?\d+(?:\.\d+)?",
+                m => double.TryParse(m.Value, System.Globalization.NumberStyles.Float,
+                        System.Globalization.CultureInfo.InvariantCulture, out var v)
+                    ? (v * factor).ToString("0.###", System.Globalization.CultureInfo.InvariantCulture)
+                    : m.Value)
+            : text;
+}
+
+/// <summary>样例用的内存队列，供「出口」节点落地消息，便于验证链路真的跑到了终点。</summary>
+public static class MessageQueue
+{
+    private static readonly System.Collections.Concurrent.ConcurrentQueue<string> Items = new();
+
+    /// <summary>放入一条消息。</summary>
+    public static void Enqueue(string text)
+    {
+        Items.Enqueue(text);
+        // 只保留最近若干条，避免长时间运行无限增长。
+        while (Items.Count > 200 && Items.TryDequeue(out _))
+        {
+        }
+    }
+
+    /// <summary>取出当前全部消息（不清空）。</summary>
+    public static string[] Snapshot() => [.. Items];
+
+    /// <summary>清空。</summary>
+    public static void Clear()
+    {
+        while (Items.TryDequeue(out _))
+        {
+        }
+    }
+}
+
 /// <summary>行协议：\n 分隔，带握手与心跳。</summary>
 public sealed class LineKind : IDeviceKind
 {
@@ -286,4 +383,12 @@ public sealed class TextCodec : IPayloadCodec, ITextPayloadCodec
 }
 
 /// <summary>示例业务消息。</summary>
-public sealed record TextMessage(string Text);
+/// <summary>
+/// 样例业务消息。实现 <see cref="IFlowTextProvider"/>，
+/// 编排链路才能读到真实文本（否则只能拿到默认 ToString）。
+/// </summary>
+public sealed record TextMessage(string Text) : IFlowTextProvider
+{
+    /// <inheritdoc />
+    public string FlowText => Text;
+}
