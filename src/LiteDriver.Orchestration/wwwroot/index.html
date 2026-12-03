@@ -451,7 +451,19 @@ function letterOf(t){ return TYPE_LETTERS[t] || (t||'?').charAt(0).toUpperCase()
 /* ---------------- 渲染 ---------------- */
 
 function renderPalette(){
-  $('palette').innerHTML = state.nodeTypes.map(t => `
+  // Session 模型：客户端/服务端只是通道方向，不是两类独立资源。
+  // 托盘合并成一个「设备（Session）」入口；拖入后自动分配设备 Id，
+  // 再在属性面板里为同一设备增减通道。
+  const channels = state.nodeTypes.filter(t => t.typeId === 'client' || t.typeId === 'server');
+  const others = state.nodeTypes.filter(t => t.typeId !== 'client' && t.typeId !== 'server');
+  const deviceEntry = channels.length ? `
+    <div class="source" draggable="true" data-type="client" data-device="1">
+      <div class="ic" style="background:#4ade8022;color:#4ade80">S</div>
+      <div style="min-width:0"><div class="t">设备（Session）</div>
+        <div class="d">一台设备一个 Session，内部包含多条通道（客户端/服务端方向可自由组合）</div></div>
+    </div>` : '';
+
+  $('palette').innerHTML = deviceEntry + others.map(t => `
     <div class="source" draggable="true" data-type="${esc(t.typeId)}">
       <div class="ic" style="background:${colorOf(t.typeId)}22;color:${colorOf(t.typeId)}">${letterOf(t.typeId)}</div>
       <div style="min-width:0"><div class="t">${esc(t.displayName)}</div>
@@ -459,16 +471,37 @@ function renderPalette(){
     </div>`).join('');
   $('palette').querySelectorAll('.source').forEach(src => {
     src.addEventListener('dragstart', ev => {
+      // 设备入口的数据带上标记，addNode 据此分配 sessionId。
       ev.dataTransfer.setData('text/plain', src.dataset.type);
+      if(src.dataset.device) ev.dataTransfer.setData('application/x-session-device', '1');
       ev.dataTransfer.effectAllowed = 'copy';
     });
   });
+}
+
+/** 按 SessionId 稳定派生颜色，让同一设备的通道视觉成组。 */
+function colorForSession(sid){
+  let hash = 0;
+  for(let i=0;i<sid.length;i++) hash = (hash*31 + sid.charCodeAt(i)) >>> 0;
+  const palette = ['#4c8dff','#34d399','#f59e0b','#a78bfa','#f472b6','#22d3ee'];
+  return palette[hash % palette.length];
 }
 
 function nodeSummary(n){
   const kv = [];
   const t = typeOf(n.nodeType);
   if(!t) return '';
+
+  // 设备通道节点：卡片上直接体现 Session 归属与方向，让「通道属于设备」一眼可见。
+  if(n.nodeType === 'client' || n.nodeType === 'server'){
+    const sid = n.settings.sessionId || n.id;
+    kv.push(['设备 Session', sid]);
+    kv.push(['通道方向', n.nodeType === 'client' ? '客户端' : '服务端']);
+    kv.push(['通道 Id', n.id]);
+    return kv.map(([k,v]) => `<div class="kv"><span>${esc(k)}</span><span>${esc(v)}</span></div>`).join('') +
+      channelStatusHtml(n);
+  }
+
   for(const f of t.fields){
     if(f.kind === 'Bool'){ if(n.settings[f.key] === 'true') kv.push([f.label, '开']); continue; }
     const v = n.settings[f.key];
@@ -481,6 +514,17 @@ function nodeSummary(n){
     extra = `<div class="kv" style="margin-top:3px"><span>状态</span><span style="color:var(--${cls==='ok'?'ok':cls==='bad'?'bad':'warn'})">${esc(st.state)}</span></div>`;
   }
   return kv.slice(0,3).map(([k,v]) => `<div class="kv"><span>${esc(k)}</span><span>${esc(v)}</span></div>`).join('') + extra;
+}
+
+/** 设备通道的运行状态（Ready / Listening / 未就绪）。 */
+function channelStatusHtml(n){
+  const st = state.status && state.status.nodes
+    ? state.status.nodes.find(x => x.id === n.id) : null;
+  const text = st && st.state ? st.state : '未知';
+  const cls = text === 'Ready' || text === 'Listening' ? 'ok'
+    : (text === 'Absent' ? 'bad' : 'warn');
+  return `<div class="kv" style="margin-top:3px"><span>状态</span>
+    <span style="color:var(--${cls})">${esc(text)}</span></div>`;
 }
 
 function renderNodes(){
@@ -534,7 +578,10 @@ function renderNodes(){
     } else {
       portHtml = `<div class="ports">${inRows}${outRows}</div>`;
     }
-    const accent = n.color || colorOf(n.nodeType);
+    // 同一台设备（Session）的通道使用同一种颜色，画布上可一眼看出归属。
+    const accent = n.color || (n.nodeType === 'client' || n.nodeType === 'server'
+      ? colorForSession(n.settings.sessionId || n.id)
+      : colorOf(n.nodeType));
     const phClass = layoutOnly ? ' placeholder' : '';
     return `<div class="node${sel}${err}${n.flipped?' flipped':''}${phClass}" data-id="${n.id}" data-type="${esc(n.nodeType)}"
                  style="left:${n.x}px;top:${n.y}px;--accent-node:${accent}">
@@ -926,10 +973,19 @@ wrap.addEventListener('drop', ev => {
   // 而且往左侧放置时会因为屏幕坐标减视口偏移而算成错误的负值。
   // 补偿量按节点真实尺寸算一半，让节点以落点为中心；固定值会在左边缘把节点推出视口。
   const w = screenToWorld(ev.clientX, ev.clientY);
-  addNode(type, w.x - NODE_W / 2, w.y - NODE_H / 2);
+  const isDevice = ev.dataTransfer.getData('application/x-session-device') === '1';
+  const node = addNode(type, w.x - NODE_W / 2, w.y - NODE_H / 2, isDevice);
+  if(isDevice && node){
+    // 每次从托盘拖入都是一台新设备，自动分配唯一 SessionId。
+    const sid = uid('dev');
+    node.settings.sessionId = sid;
+    node.label = sid;
+    renderNodes(); renderProps();
+    setMsg('已创建设备 ' + sid + '，可在属性面板添加通道');
+  }
 });
 
-function addNode(type, x, y){
+function addNode(type, x, y, isDevice){
   const t = state.typeMap[type];
   if(!t) return;
   snapshot();
@@ -964,7 +1020,8 @@ function addNode(type, x, y){
   state.nodes.push(n);
   state.selected = n.id;
   renderNodes(); renderProps();
-  setMsg('已添加 ' + t.displayName);
+  if(!isDevice) setMsg('已添加 ' + t.displayName);
+  return n;
 }
 
 /** 复制一个节点（含其设置），偏移 28px 放置，不复制连线。 */
@@ -1387,11 +1444,34 @@ function renderProps(){
     routeInfo = `<div class="ports-view" style="margin-top:-4px">${rows}</div>`;
   }
 
+  // 设备通道节点：显示所属 Session 的全部通道，并提供一键添加。
+  // 这是「一台设备一个 Session」最直观的操作入口。
+  let devicePanel = '';
+  if(n.nodeType === 'client' || n.nodeType === 'server'){
+    const sid = n.settings.sessionId || n.id;
+    const siblings = state.nodes.filter(x =>
+      (x.nodeType === 'client' || x.nodeType === 'server') &&
+      (x.settings.sessionId || x.id) === sid);
+    const rows = siblings.map(x => `<div class="pv">
+      <span>${x.nodeType === 'client' ? 'C 客户端' : 'S 服务端'} · ${esc(x.id)}</span>
+      <b>${x.id === n.id ? '当前' : '\u2192'}</b></div>`).join('');
+    devicePanel = `<div class="field" style="margin-top:2px">
+      <label style="color:#4ade80">设备 Session：${esc(sid)}</label>
+      <div class="hint" style="margin-bottom:6px">本设备共有 ${siblings.length} 条通道，均归属同一个 Session</div>
+      <div class="ports-view">${rows}</div>
+      <div style="display:flex;gap:6px;margin-top:6px">
+        <button class="ghost" id="p-addclient" style="flex:1">+ 客户端通道</button>
+        <button class="ghost" id="p-addserver" style="flex:1">+ 服务端通道</button>
+      </div>
+    </div>`;
+  }
+
   let html = `<div class="ports-view">
       ${(t?t.ports:[]).map(p => `<div class="pv"><span>${p.direction==='Input'?'◀':'▶'} ${esc(p.label)}</span>
         <b>${esc(p.dataType)}${p.required?' *':''}</b></div>`).join('')}
     </div>
     ${routeInfo}
+    ${devicePanel}
     <div class="field"><label>显示名</label><input id="p-label" value="${esc(n.label)}"></div>
     <div class="field"><label>节点颜色</label>
       <div class="color-row">
@@ -1512,6 +1592,39 @@ function renderProps(){
         state.errIds.delete(n.id);
       });
     }
+  }
+
+  // 一键为当前 Session 添加通道，自动继承 sessionId 与协议。
+  for(const [btnId, type, label] of [
+    ['p-addclient','client','客户端通道'], ['p-addserver','server','服务端通道']]){
+    const btn = $(btnId);
+    if(!btn) continue;
+    btn.onclick = () => {
+      const sid = n.settings.sessionId || n.id;
+      snapshot();
+      const fresh = addNode(type, n.x + NODE_W + 40, n.y + (type === 'client' ? 0 : NODE_H + 30), false);
+      if(fresh){
+        // 新通道继承设备归属与协议，保证编译后仍合并进同一个 Session。
+        fresh.settings.sessionId = sid;
+        fresh.settings.kindId = n.settings.kindId || '';
+        // 新通道必须带合法默认端点/端口，否则图校验失败、apply 被拒。
+        if(type === 'client'){
+          fresh.settings.endpoints = '127.0.0.1:502';
+          fresh.settings.retryInitialMs = '500';
+          fresh.settings.retryMaxMs = '30000';
+          fresh.settings.connectTimeoutMs = '3000';
+        } else {
+          fresh.settings.host = '0.0.0.0';
+          fresh.settings.port = '0';
+          fresh.settings.sessionMode = 'replace';
+          fresh.settings.maxSessions = '64';
+        }
+        fresh.label = label + ' · ' + sid;
+        state.selected = fresh.id;
+        renderNodes(); renderProps();
+        setMsg('已为设备 ' + sid + ' 添加' + label);
+      }
+    };
   }
 
   const procBtn = $('p-procrun');

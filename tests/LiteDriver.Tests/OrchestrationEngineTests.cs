@@ -956,7 +956,7 @@ public sealed class OrchestrationEngineTests
         // 两个通道同属 device-1 → 一个 Session；另一台设备独立 → 共两个 Session。
         Assert.Equal(2, sessions.Length);
 
-        var device = Assert.Single(sessions.Where(s => s.SessionId == "device-1"));
+        var device = Assert.Single(sessions, s => s.SessionId == "device-1");
         Assert.Equal(2, device.Channels.Length);
         Assert.Contains(device.Channels, c => c.ChannelId == "cmd" && c.Direction == ChannelDirection.Client);
         Assert.Contains(device.Channels, c => c.ChannelId == "report" && c.Direction == ChannelDirection.Server);
@@ -1003,5 +1003,22 @@ public sealed class OrchestrationEngineTests
         var report = await engine.ApplyAsync(graph);
         Assert.False(report.Ok);
         Assert.Contains(report.Issues, i => i.Code == "session_kind_conflict");
+    }
+
+    [Fact]
+    public void Should_PresentSessionAsSinglePaletteEntry()
+    {
+        // UI 必须体现 Session 模型：客户端/服务端不能作为两类独立资源出现在托盘，
+        // 而是合并成一个「设备（Session）」入口，通道在设备内部添加。
+        var html = File.ReadAllText(FindIndexHtml());
+
+        Assert.Contains("设备（Session）", html);
+        Assert.Contains("data-device=\"1\"", html);
+        Assert.Contains("一台设备一个 Session，内部包含多条通道", html);
+        Assert.Contains("p-addclient", html);
+        Assert.Contains("p-addserver", html);
+        // 节点卡片必须显示设备归属与通道方向。
+        Assert.Contains("设备 Session", html);
+        Assert.Contains("通道方向", html);
     }
 }

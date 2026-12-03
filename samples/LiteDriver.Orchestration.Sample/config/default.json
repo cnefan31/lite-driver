@@ -7,7 +7,7 @@
       {
         "id": "client-1",
         "nodeType": "client",
-        "label": "客户端",
+        "label": "设备通道 · 下发",
         "x": 40,
         "y": 40,
         "settings": {
@@ -53,7 +53,7 @@
       {
         "id": "server-1",
         "nodeType": "server",
-        "label": "服务端",
+        "label": "设备通道 · 上报",
         "x": 40,
         "y": 330,
         "settings": {
