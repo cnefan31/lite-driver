@@ -133,7 +133,11 @@ public static class BuiltInNodeTypes
             new NodeField("retryInitialMs", "初始退避 ms", NodeFieldKind.Number, "500"),
             new NodeField("retryMaxMs", "退避上限 ms", NodeFieldKind.Number, "30000"),
             new NodeField("connectTimeoutMs", "拨号超时 ms", NodeFieldKind.Number, "3000"),
-            new NodeField("heartbeatEnabled", "应用层心跳", NodeFieldKind.Bool, "false", "协议需实现心跳，否则库会显式报错")
+            new NodeField("heartbeatEnabled", "应用层心跳", NodeFieldKind.Bool, "false", "协议需实现心跳，否则库会显式报错"),
+            new NodeField("heartbeatIntervalMs", "心跳间隔 ms", NodeFieldKind.Number, "5000", "探测帧发送间隔"),
+            new NodeField("heartbeatMisses", "允许失联次数", NodeFieldKind.Number, "3", "连续多少次未回应判定链路失效"),
+            new NodeField("heartbeatSilentMs", "静默上限 ms", NodeFieldKind.Number, "20000", "0 表示不限制"),
+            new NodeField("heartbeatResponseTimeoutMs", "探测超时 ms", NodeFieldKind.Number, "2000", "单次探测等待回应的超时")
         ];
 
         public string? Validate(GraphNode node, INodeTypeCatalogView catalog)
@@ -204,7 +208,11 @@ public static class BuiltInNodeTypes
                  new NodeFieldOption("multi", "多会话（按上限并存）")]),
             new NodeField("maxSessions", "最大会话", NodeFieldKind.Number, "64",
                 "仅在「多会话」模式下生效"),
-            new NodeField("heartbeatEnabled", "应用层心跳", NodeFieldKind.Bool, "false")
+            new NodeField("heartbeatEnabled", "应用层心跳", NodeFieldKind.Bool, "false"),
+            new NodeField("heartbeatIntervalMs", "心跳间隔 ms", NodeFieldKind.Number, "5000", "探测帧发送间隔"),
+            new NodeField("heartbeatMisses", "允许失联次数", NodeFieldKind.Number, "3", "连续多少次未回应判定链路失效"),
+            new NodeField("heartbeatSilentMs", "静默上限 ms", NodeFieldKind.Number, "20000", "0 表示不限制"),
+            new NodeField("heartbeatResponseTimeoutMs", "探测超时 ms", NodeFieldKind.Number, "2000", "单次探测等待回应的超时")
         ];
 
         public string? Validate(GraphNode node, INodeTypeCatalogView catalog)

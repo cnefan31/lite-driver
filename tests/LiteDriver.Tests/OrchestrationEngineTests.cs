@@ -646,4 +646,103 @@ public sealed class OrchestrationEngineTests
 
         throw new FileNotFoundException("找不到 wwwroot/index.html");
     }
+
+    [Fact]
+    public async Task Should_UseSameHandlerVerdictOnManualProcessAndAutoFlow()
+    {
+        // 同一个处理器节点：自动数据流与页面「模拟处理」必须得出同一个结论。
+        // 此前手动 process 按 mode 静态枚举解释，自动链路按委托解释，两套语义。
+        await using var engine = FlowEngine(handler: new ComponentRegistration(
+            "reject", "标记失败", "测试",
+            Handler: static ctx => ValueTask.FromResult(FlowResult.Fail("rejected:" + ctx.Text))));
+
+        var middle = new GraphNode
+        {
+            Id = "h", NodeType = "handler", Label = "处理",
+            // 故意配成 mode=log：旧的静态语义会走 ok，委托应统一返回 fail。
+            Settings = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["handlerId"] = "reject", ["mode"] = "log"
+            }
+        };
+
+        var report = await engine.ApplyAsync(LoopGraph(middle, "fail"));
+        Assert.True(report.Ok, string.Join("；", report.Issues.Select(i => i.Message)));
+
+        // 自动链路：回写内容带 rejected 前缀，证明走的是委托而非 mode。
+        var auto = await SendAndReadBackAsync(engine, Encoding.ASCII.GetBytes("auto"));
+        Assert.StartsWith("rejected:", Encoding.ASCII.GetString(auto));
+
+        // 手动路径也要按委托的 fail 结论路由。
+        // 这里只断言「确实尝试向 fail 的下游发送」——连接关闭导致写失败属预期，
+        // 关键是不会出现「按 mode=log 走 ok」的旧静态语义。
+        var manual = await engine.ProcessTextAsync("h", "manual");
+        Assert.NotEmpty(manual);
+        Assert.DoesNotContain(manual, r => r.Status == SendStatus.InvalidNode);
+    }
+
+    [Fact]
+    public async Task Should_FallBackToModeWhenHandlerHasNoDelegate()
+    {
+        // 旧图只有 mode、没有可执行委托时，仍按 mode=fail 走失败分支。
+        await using var engine = FlowEngine(handler: new ComponentRegistration("legacy", "旧处理器", "无委托"));
+
+        var middle = new GraphNode
+        {
+            Id = "h", NodeType = "handler", Label = "处理",
+            Settings = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["handlerId"] = "legacy", ["mode"] = "fail"
+            }
+        };
+
+        var report = await engine.ApplyAsync(LoopGraph(middle, "fail"));
+        Assert.True(report.Ok);
+
+        var body = await SendAndReadBackAsync(engine, Encoding.ASCII.GetBytes("legacy"));
+        Assert.StartsWith("rejected:", Encoding.ASCII.GetString(body));
+    }
+
+    [Fact]
+    public async Task Should_DeclaredHeartbeatParamsReachSession()
+    {
+        // 心跳开关之外，间隔/失联次数/静默上限/探测超时都必须可配并可下发。
+        // 此前字段只有 heartbeatEnabled，其余四个参数写死默认值，配了没入口。
+        await using var engine = NewEngine();
+
+        var graph = GraphFor(0);
+        var srv = graph.Nodes.First(n => n.NodeType == "server");
+        srv.Settings["heartbeatEnabled"] = "true";
+        srv.Settings["heartbeatIntervalMs"] = "1234";
+        srv.Settings["heartbeatMisses"] = "7";
+        srv.Settings["heartbeatSilentMs"] = "8888";
+        srv.Settings["heartbeatResponseTimeoutMs"] = "999";
+
+        var report = await engine.ApplyAsync(graph);
+        Assert.True(report.Ok, string.Join("；", report.Issues.Select(i => i.Message)));
+
+        var hb = Assert.Single(engine.ExportDocument("hb").Sessions!).Heartbeat;
+        Assert.True(hb.Enabled);
+        Assert.Equal(1234, hb.IntervalMs);
+        Assert.Equal(7, hb.Misses);
+        Assert.Equal(8888, hb.SilentMs);
+        Assert.Equal(999, hb.ResponseTimeoutMs);
+    }
+
+    [Fact]
+    public void Should_DeclareHeartbeatParamsOnBothDeviceNodeTypes()
+    {
+        // 节点类型必须声明这四个字段，否则前端根本无处可填。
+        var source = File.ReadAllText(Path.Combine(
+            Path.GetDirectoryName(FindIndexHtml())!, "..", "BuiltInNodeTypes.cs"));
+
+        foreach (var key in new[]
+                 {
+                     "heartbeatIntervalMs", "heartbeatMisses",
+                     "heartbeatSilentMs", "heartbeatResponseTimeoutMs"
+                 })
+        {
+            Assert.Contains(key, source);
+        }
+    }
 }

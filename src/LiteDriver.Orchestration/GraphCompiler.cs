@@ -500,7 +500,15 @@ public static class GraphCompiler
                         CodecId = codecId.Length == 0 ? null : codecId,
                         // 协议私有参数必须真正下发，否则前端配了也不生效。
                         KindSettings = ExtractKindSettings(node, kindId, kindFields),
-                        Heartbeat = new HeartbeatOptions { Enabled = node.GetBool("heartbeatEnabled") },
+                        Heartbeat = new HeartbeatOptions
+                        {
+                            Enabled = node.GetBool("heartbeatEnabled"),
+                            IntervalMs = Math.Clamp(node.GetInt("heartbeatIntervalMs", 5_000), 1, 3_600_000),
+                            Misses = Math.Clamp(node.GetInt("heartbeatMisses", 3), 1, 100),
+                            SilentMs = Math.Clamp(node.GetInt("heartbeatSilentMs", 20_000), 0, 3_600_000),
+                            ResponseTimeoutMs = Math.Clamp(
+                                node.GetInt("heartbeatResponseTimeoutMs", 2_000), 1, 600_000)
+                        },
                         Channels =
                         [
                             new ChannelDescriptor
@@ -550,7 +558,15 @@ public static class GraphCompiler
                         CodecId = codecId.Length == 0 ? null : codecId,
                         // 协议私有参数必须真正下发，否则前端配了也不生效。
                         KindSettings = ExtractKindSettings(node, kindId, kindFields),
-                        Heartbeat = new HeartbeatOptions { Enabled = node.GetBool("heartbeatEnabled") },
+                        Heartbeat = new HeartbeatOptions
+                        {
+                            Enabled = node.GetBool("heartbeatEnabled"),
+                            IntervalMs = Math.Clamp(node.GetInt("heartbeatIntervalMs", 5_000), 1, 3_600_000),
+                            Misses = Math.Clamp(node.GetInt("heartbeatMisses", 3), 1, 100),
+                            SilentMs = Math.Clamp(node.GetInt("heartbeatSilentMs", 20_000), 0, 3_600_000),
+                            ResponseTimeoutMs = Math.Clamp(
+                                node.GetInt("heartbeatResponseTimeoutMs", 2_000), 1, 600_000)
+                        },
                         Channels =
                         [
                             new ChannelDescriptor

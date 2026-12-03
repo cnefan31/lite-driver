@@ -646,32 +646,12 @@ public sealed class OrchestrationEngine : IAsyncDisposable, INodeTypeCatalogView
 
             case "handler":
             {
-                var reg = FindHandler(node.Get("handlerId"));
-                var verdict = FlowVerdict.Ok;
-                if (reg?.Handler is not null)
-                {
-                    var ctx = new FlowContext
-                    {
-                        NodeId = node.Id,
-                        ComponentId = reg.Id,
-                        Parameter = node.Get("mode"),
-                        Text = flowText,
-                        ChannelId = message.ChannelId,
-                        CancellationToken = ct
-                    };
-                    var result = await reg.Handler(ctx).ConfigureAwait(false);
-                    verdict = result.Verdict;
-                    flowText = result.Text ?? ctx.Text;
-                }
-
+                // 与页面「模拟处理」共用同一处委托调用，结论与内容改写两条路径一致。
+                var (verdict, processed) = await InvokeHandlerAsync(
+                    node, flowText, message.ChannelId, ct).ConfigureAwait(false);
+                flowText = processed;
                 write(payload, flowText, isMessage);
-                var port = verdict switch
-                {
-                    FlowVerdict.Retry => "retry",
-                    FlowVerdict.Fail => "fail",
-                    _ => "ok"
-                };
-                return (port, false);
+                return (VerdictPort(verdict), false);
             }
 
             case "encoder":
@@ -945,6 +925,52 @@ public sealed class OrchestrationEngine : IAsyncDisposable, INodeTypeCatalogView
     }
 
     /// <summary>
+    /// 执行处理器节点的委托，返回结论与处理后的文本。
+    /// <para>
+    /// 自动数据流与页面「模拟处理」共用这一处，保证同一个 handler 节点无论从哪条
+    /// 路径进入，结论（ok/retry/fail）与内容改写都一致。
+    /// 没有注册委托时按 <c>mode</c> 的静态语义兜底，让旧图仍可用。
+    /// </para>
+    /// </summary>
+    private async ValueTask<(FlowVerdict Verdict, string Text)> InvokeHandlerAsync(
+        GraphNode handler,
+        string text,
+        string channelId,
+        CancellationToken ct)
+    {
+        var mode = handler.Get("mode");
+        var registration = FindHandler(handler.Get("handlerId"));
+
+        if (registration?.Handler is not null)
+        {
+            var ctx = new FlowContext
+            {
+                NodeId = handler.Id,
+                ComponentId = registration.Id,
+                Parameter = mode,
+                Text = text,
+                ChannelId = channelId,
+                CancellationToken = ct
+            };
+            var result = await registration.Handler(ctx).ConfigureAwait(false);
+            return (result.Verdict, result.Text ?? ctx.Text);
+        }
+
+        // 无委托：按旧的 mode 静态语义兜底。
+        var verdict = mode == "fail" ? FlowVerdict.Fail : FlowVerdict.Ok;
+        var fallback = mode == "echo" ? text : (verdict == FlowVerdict.Fail ? "rejected: " + text : text);
+        return (verdict, fallback);
+    }
+
+    /// <summary>结论 → 输出端口。</summary>
+    private static string VerdictPort(FlowVerdict verdict) => verdict switch
+    {
+        FlowVerdict.Retry => "retry",
+        FlowVerdict.Fail => "fail",
+        _ => "ok"
+    };
+
+    /// <summary>
     /// 模拟一次处理并路由：给处理器喂一条消息，按 <c>mode</c> 产生结果并沿对应输出下发。
     /// 用于页面调试与验证「设备上报 → 处理 → 结果回写」闭环。
     /// </summary>
@@ -960,18 +986,13 @@ public sealed class OrchestrationEngine : IAsyncDisposable, INodeTypeCatalogView
             return [NodeSendResult.Fail(SendStatus.InvalidNode, handlerNodeId, "不是处理器节点")];
         }
 
-        var mode = handler.Get("mode");
-        var port = mode switch
-        {
-            "fail" => "fail",
-            _ => "ok"
-        };
+        var inputText = MessageToText(input);
+        var (verdict, processed) = await InvokeHandlerAsync(
+            handler, inputText, handlerNodeId, ct).ConfigureAwait(false);
+        var port = VerdictPort(verdict);
 
-        // echo 模式把输入原样回传；其余模式产生一条结果消息
-        var output = input.HasValue && mode == "echo"
-            ? input
-            : PayloadMessage.From(new HandlerResult(handlerNodeId, mode, port, mode), "handler-result");
-
+        // 处理结果需能被下游设备的 codec 编码，因此统一转成文本消息。
+        var output = BuildOutboundMessage(graph, handlerNodeId, port, processed);
         return await EmitFromHandlerAsync(handlerNodeId, port, output, ct).ConfigureAwait(false);
     }
 
@@ -991,13 +1012,12 @@ public sealed class OrchestrationEngine : IAsyncDisposable, INodeTypeCatalogView
             return [NodeSendResult.Fail(SendStatus.InvalidNode, handlerNodeId, "不是处理器节点")];
         }
 
-        var mode = handler.Get("mode");
-        var port = mode == "fail" ? "fail" : "ok";
+        var (verdict, processed) = await InvokeHandlerAsync(
+            handler, text, handlerNodeId, ct).ConfigureAwait(false);
+        var port = VerdictPort(verdict);
 
         // 处理结果用下游设备的文本 codec 构造，确保能被编码后写回 socket。
-        // 若 mode=echo，把输入文本原样回传；否则回传「处理后的文本」。
-        var outputText = mode == "echo" ? text : $"[{port}] {text}";
-        var message = BuildOutboundMessage(graph, handlerNodeId, port, outputText);
+        var message = BuildOutboundMessage(graph, handlerNodeId, port, processed);
         return await EmitFromHandlerAsync(handlerNodeId, port, message, ct).ConfigureAwait(false);
     }
 
