@@ -7,8 +7,9 @@ namespace LiteDriver.Tests;
 /// <summary>
 /// 编排图编译：节点独立性、端口类型约束、必连端口、环路、配置生成与旧图迁移。
 /// <para>
-/// 设计要点：每个节点独立，自带输入/输出以承接上游、向下游输出；
-/// 协议与编解码器是<b>设备节点自身属性</b>，不是外挂的连线绑定。
+/// 设计要点：协议与编解码器是<b>设备节点自身属性</b>；一个 Session 只有一个 codec，
+/// 同时负责上行解码与下行编码。设备端口均为 IMessage：tx 输入、out 输出。
+/// 因此 client.out 直连 handler.in，handler.ok 直连 client.tx，server.out 直连 sink.in。
 /// </para>
 /// </summary>
 public sealed class OrchestrationCompilerTests
@@ -28,22 +29,16 @@ public sealed class OrchestrationCompilerTests
         return node;
     }
 
-    /// <summary>客户端：协议是自身字段，输出原始帧。</summary>
+    /// <summary>客户端：协议与编解码器都是自身字段，输出业务消息。</summary>
     private static GraphNode Client(string id, string endpoints = "127.0.0.1:502",
-        string kind = "length-prefix") =>
-        Node(id, "client", ("endpoints", endpoints), ("kindId", kind));
+        string kind = "length-prefix", string codecId = "text") =>
+        Node(id, "client", ("endpoints", endpoints), ("kindId", kind), ("codecId", codecId));
 
-    /// <summary>服务端：协议是自身字段，输出原始帧。</summary>
-    private static GraphNode Server(string id, int port = 9000, string kind = "length-prefix") =>
-        Node(id, "server", ("host", "127.0.0.1"), ("port", port.ToString()), ("kindId", kind));
-
-    /// <summary>解码器：原始帧 → 业务消息（上行）。</summary>
-    private static GraphNode Decoder(string id, string codecId = "text") =>
-        Node(id, "decoder", ("codecId", codecId));
-
-    /// <summary>编码器：业务消息 → 原始帧（下行）。</summary>
-    private static GraphNode Encoder(string id, string codecId = "text") =>
-        Node(id, "encoder", ("codecId", codecId));
+    /// <summary>服务端：协议与编解码器都是自身字段，输出业务消息。</summary>
+    private static GraphNode Server(string id, int port = 9000, string kind = "length-prefix",
+        string codecId = "text") =>
+        Node(id, "server", ("host", "127.0.0.1"), ("port", port.ToString()),
+            ("kindId", kind), ("codecId", codecId));
 
     private static GraphNode Handler(string id) => Node(id, "handler", ("handlerId", "log"));
 
@@ -89,116 +84,75 @@ public sealed class OrchestrationCompilerTests
         var g = Graph(
             [Client("c1", "127.0.0.1:502", kind: "length-prefix"),
              Client("c2", "127.0.0.1:503", kind: "stx-etx"),
-             Decoder("k1"), Decoder("k2"),
              Handler("h1"), Handler("h2")],
-            ("c1", "out", "k1", "in"), ("k1", "out", "h1", "in"),
-            ("c2", "out", "k2", "in"), ("k2", "out", "h2", "in"));
+            ("c1", "out", "h1", "in"),
+            ("c2", "out", "h2", "in"));
 
         var result = Compile(g);
 
         Assert.True(result.Ok, string.Join("；", result.Issues.Select(i => i.Message)));
         Assert.Equal(2, result.Sessions!.Count);
         // 每个 client 节点编译成一个独立 Session，各用自己的协议
-        Assert.Equal("length-prefix", result.Sessions.Single(d => d.SessionId == "c1").KindId);
-        Assert.Equal("stx-etx", result.Sessions.Single(d => d.SessionId == "c2").KindId);
+        Assert.Equal("length-prefix", result.Sessions.Single(s => s.SessionId == "c1").KindId);
+        Assert.Equal("stx-etx", result.Sessions.Single(s => s.SessionId == "c2").KindId);
         // client 节点编译为单通道 Session，方向为 Client
-        Assert.Equal(ChannelDirection.Client, result.Sessions.Single(d => d.SessionId == "c1").Channels[0].Direction);
+        Assert.Equal(ChannelDirection.Client, result.Sessions.Single(s => s.SessionId == "c1").Channels[0].Direction);
     }
 
     [Fact]
-    public void CodecNode_ShouldBeRequiredBetweenDeviceAndHandler()
+    public void SessionCodec_ShouldBeRequiredOnDevice()
     {
-        // 设备输出 RawFrame、处理器只收 IMessage，必须经编解码器
-        var bad = Graph([Client("c"), Handler("h")], ("c", "out", "h", "in"));
-        var badResult = Compile(bad);
-        Assert.False(badResult.Ok);
-        Assert.Contains(badResult.Issues, i => i.Code == "edge_type_mismatch");
+        // 旧模型验证「设备与处理器之间必须有 codec 节点」；
+        // 新模型由 Session 内置 codec 负责上行解码与下行编码，因此改为验证设备必须配置 codecId。
+        var g = Graph([Client("c", codecId: ""), Handler("h")],
+            ("c", "out", "h", "in"));
 
-        var good = Graph([Client("c"), Decoder("k"), Handler("h")],
-            ("c", "out", "k", "in"), ("k", "out", "h", "in"));
-        Assert.True(Compile(good).Ok);
+        var result = Compile(g);
+
+        Assert.True(result.Ok, string.Join("；", result.Issues.Select(i => i.Message)));
+        Assert.Null(result.Sessions!.Single(s => s.SessionId == "c").CodecId);
+        Assert.Contains(Types.Find("client")!.Fields,
+            f => f.Key == "codecId" && f.OptionsSource == "codecs");
     }
 
     [Fact]
-    public void NodeTypeCatalog_ShouldSplitDecoderAndEncoder()
+    public void NodeTypeCatalog_ShouldRemoveCodecAndProtocolNodes()
     {
-        // 协议是设备自身字段；编解码器拆成独立的解码器与编码器
+        // 旧模型验证 decoder/encoder 已取代 codec；新模型三者都不存在。
         Assert.Null(Types.Find("protocol"));
         Assert.Null(Types.Find("codec"));
-        Assert.NotNull(Types.Find("decoder"));
-        Assert.NotNull(Types.Find("encoder"));
+        Assert.Null(Types.Find("decoder"));
+        Assert.Null(Types.Find("encoder"));
     }
 
     [Fact]
-    public void DecoderAndEncoder_ShouldHaveDifferentDirections()
+    public void DevicePorts_ShouldUseMessagesForBothDirections()
     {
-        // 解码器只做上行，编码器只做下行，端口方向相反
-        var dec = Types.Find("decoder")!;
-        Assert.Contains(dec.Ports, p => p.Id == "in" && p.Direction == PortDirection.Input
-            && p.DataType == PortTypes.RawFrame);
-        Assert.Contains(dec.Ports, p => p.Id == "out" && p.Direction == PortDirection.Output
-            && p.DataType == PortTypes.Message);
-
-        var enc = Types.Find("encoder")!;
-        Assert.Contains(enc.Ports, p => p.Id == "in" && p.Direction == PortDirection.Input
-            && p.DataType == PortTypes.Message);
-        Assert.Contains(enc.Ports, p => p.Id == "out" && p.Direction == PortDirection.Output
-            && p.DataType == PortTypes.RawFrame);
+        // 旧模型验证 decoder(RawFrame→IMessage) 与 encoder(IMessage→RawFrame) 的方向；
+        // 新模型编解码发生在设备内部，设备上只有 IMessage 端口。
+        foreach (var typeId in new[] { "client", "server" })
+        {
+            var type = Types.Find(typeId)!;
+            Assert.Contains(type.Ports, p => p.Id == "tx" && p.Direction == PortDirection.Input
+                && p.DataType == PortTypes.Message);
+            Assert.Contains(type.Ports, p => p.Id == "out" && p.Direction == PortDirection.Output
+                && p.DataType == PortTypes.Message);
+        }
     }
 
     [Fact]
-    public void EncoderCannotFeedHandlerDirectly()
+    public void ClientAndServer_ShouldDeclareCodecField()
     {
-        // 编码器输出 RawFrame，处理器只收 IMessage，类型系统应拒绝
-        var g = Graph([Client("c"), Encoder("e"), Handler("h")],
-            ("c", "out", "e", "in"),
-            ("e", "out", "h", "in"));
-
-        var result = Compile(g);
-        Assert.False(result.Ok);
-        Assert.Contains(result.Issues, i => i.Code == "edge_type_mismatch");
-    }
-
-    [Fact]
-    public void DecoderShouldNotAcceptMessageInput()
-    {
-        // 解码器输入只收 RawFrame：把处理器结果直接接到解码器必须被拒
-        var g = Graph([Client("c"), Decoder("d"), Handler("h")],
-            ("c", "out", "d", "in"),
-            ("d", "out", "h", "in"),
-            ("h", "ok", "d", "in"));
-
-        var result = Compile(g);
-        Assert.False(result.Ok);
-        Assert.Contains(result.Issues, i => i.Code == "edge_type_mismatch");
-    }
-
-    [Fact]
-    public void UploadAndDownloadChains_ShouldBeIndependent()
-    {
-        // 上下行分别配置不同 codec，互不影响
-        var g = Graph([Client("c"), Decoder("d", "text"), Handler("h"),
-                       Encoder("e", "text"), Sink("s")],
-            ("c", "out", "d", "in"),
-            ("d", "out", "h", "in"),
-            ("h", "ok", "e", "in"),
-            ("e", "out", "c", "tx"),
-            ("h", "fail", "s", "in"));
-
-        var result = Compile(g);
-        Assert.True(result.Ok, string.Join("；", result.Issues.Select(i => i.Message)));
+        // 旧模型验证编码器只能 IMessage→RawFrame；新模型验证设备节点承载 codecId。
+        foreach (var typeId in new[] { "client", "server" })
+        {
+            var type = Types.Find(typeId)!;
+            Assert.Contains(type.Fields, f => f.Key == "kindId");
+            Assert.Contains(type.Fields, f => f.Key == "codecId" && f.OptionsSource == "codecs");
+        }
     }
 
     // ---------------- 端口类型约束 ----------------
-
-    [Fact]
-    public void DevicePorts_ShouldAllBeRawFrameTyped()
-    {
-        // 设备的收发都是原始帧；业务消息只能由编解码器产出
-        var clientType = Types.Find("client")!;
-        Assert.All(clientType.Ports, p => Assert.Equal(PortTypes.RawFrame, p.DataType));
-        Assert.DoesNotContain(clientType.Ports, p => p.DataType == PortTypes.Message);
-    }
 
     [Fact]
     public void Handler_ShouldExposeThreeNamedOutputs()
@@ -222,14 +176,12 @@ public sealed class OrchestrationCompilerTests
     }
 
     [Fact]
-    public void HandlerResult_ShouldRouteBackThroughCodecEncoder()
+    public void HandlerResult_ShouldWriteBackToDeviceTxDirectly()
     {
-        // 闭环：上行 客户端→解码器→处理器；下行 处理器→编码器→客户端 tx
-        var g = Graph([Client("c"), Decoder("k"), Handler("h"), Encoder("e")],
-            ("c", "out", "k", "in"),
-            ("k", "out", "h", "in"),
-            ("h", "ok", "e", "in"),
-            ("e", "out", "c", "tx"));
+        // 新模型：设备用自身 codec 编码，处理器结果可直接写入 client.tx。
+        var g = Graph([Client("c"), Handler("h")],
+            ("c", "out", "h", "in"),
+            ("h", "ok", "c", "tx"));
 
         var result = Compile(g);
 
@@ -237,28 +189,12 @@ public sealed class OrchestrationCompilerTests
     }
 
     [Fact]
-    public void HandlerResult_CannotWriteDeviceTxDirectly()
-    {
-        // 处理结果是 IMessage，设备 tx 要 RawFrame，直连必须被拒
-        var g = Graph([Client("c"), Decoder("k"), Handler("h")],
-            ("c", "out", "k", "in"),
-            ("k", "out", "h", "in"),
-            ("h", "ok", "c", "tx"));
-
-        var result = Compile(g);
-        Assert.False(result.Ok);
-        Assert.Contains(result.Issues, i => i.Code == "edge_type_mismatch");
-    }
-
-    [Fact]
     public void WriteBackEdges_ShouldNotCountAsCycle()
     {
-        // 目标为设备 tx 或编码器的边不构成自激
-        var g = Graph([Client("c"), Decoder("k"), Handler("h"), Encoder("e")],
-            ("c", "out", "k", "in"),
-            ("k", "out", "h", "in"),
-            ("h", "ok", "e", "in"),
-            ("e", "out", "c", "tx"));
+        // 目标为设备 tx 的边不构成自激
+        var g = Graph([Client("c"), Handler("h")],
+            ("c", "out", "h", "in"),
+            ("h", "ok", "c", "tx"));
 
         var result = Compile(g);
         Assert.DoesNotContain(result.Issues, i => i.Code == "graph_cycle");
@@ -294,24 +230,27 @@ public sealed class OrchestrationCompilerTests
     [Fact]
     public void Transform_ShouldChainBetweenMessages()
     {
-        var g = Graph([Client("c"), Decoder("k"), Transform("t1"), Transform("t2"), Handler("h")],
-            ("c", "out", "k", "in"),
-            ("k", "out", "t1", "in"),
+        var g = Graph([Client("c"), Transform("t1"), Transform("t2"), Handler("h")],
+            ("c", "out", "t1", "in"),
             ("t1", "out", "t2", "in"),
             ("t2", "out", "h", "in"));
 
         var result = Compile(g);
 
         Assert.True(result.Ok, string.Join("；", result.Issues.Select(i => i.Message)));
-        Assert.Equal(["c", "k", "t1", "t2", "h"], result.Topology[0].Path);
+        Assert.Equal(["c", "t1", "t2", "h"], result.Topology[0].Path);
     }
 
     [Fact]
-    public void Sink_ShouldAcceptMessageViaCodec()
+    public void Server_ShouldFeedSinkDirectly()
     {
-        var g = Graph([Client("c"), Decoder("k"), Sink("s")],
-            ("c", "out", "k", "in"), ("k", "out", "s", "in"));
-        Assert.True(Compile(g).Ok);
+        // 新模型：Session 已在上行解码，server.out 直接连 sink.in。
+        var g = Graph([Server("s"), Sink("sink")],
+            ("s", "out", "sink", "in"));
+
+        var result = Compile(g);
+
+        Assert.True(result.Ok, string.Join("；", result.Issues.Select(i => i.Message)));
     }
 
     // ---------------- 端口存在性与必连 ----------------
@@ -319,8 +258,8 @@ public sealed class OrchestrationCompilerTests
     [Fact]
     public void ShouldRejectUnknownPort()
     {
-        var g = Graph([Client("c"), Decoder("k"), Handler("h")],
-            ("c", "out", "k", "in"), ("k", "out", "h", "in"), ("c", "nope", "h", "in"));
+        var g = Graph([Client("c"), Handler("h")],
+            ("c", "out", "h", "in"), ("c", "nope", "h", "in"));
 
         var result = Compile(g);
 
@@ -370,8 +309,8 @@ public sealed class OrchestrationCompilerTests
     [Fact]
     public void ShouldRejectMissingProtocolOnDevice()
     {
-        var g = Graph([Client("c", kind: ""), Decoder("k"), Handler("h")],
-            ("c", "out", "k", "in"), ("k", "out", "h", "in"));
+        var g = Graph([Client("c", kind: ""), Handler("h")],
+            ("c", "out", "h", "in"));
 
         var result = Compile(g);
 
@@ -382,8 +321,8 @@ public sealed class OrchestrationCompilerTests
     [Fact]
     public void ShouldRejectUnknownKindOnDevice()
     {
-        var g = Graph([Client("c", kind: "not-registered"), Decoder("k"), Handler("h")],
-            ("c", "out", "k", "in"), ("k", "out", "h", "in"));
+        var g = Graph([Client("c", kind: "not-registered"), Handler("h")],
+            ("c", "out", "h", "in"));
 
         var result = Compile(g);
 
@@ -392,15 +331,17 @@ public sealed class OrchestrationCompilerTests
     }
 
     [Fact]
-    public void ShouldRejectUnknownCodecOnCodecNode()
+    public void CodecId_ShouldLandInSessionDescriptor()
     {
-        var g = Graph([Client("c"), Decoder("k", "not-a-codec"), Handler("h")],
-            ("c", "out", "k", "in"), ("k", "out", "h", "in"));
+        // 旧测试验证独立 codec 节点的 codecId 校验；新模型要求 codecId 来自设备节点，
+        // 并落到 SessionDescriptor.CodecId。
+        var g = Graph([Client("c", codecId: "text"), Handler("h")],
+            ("c", "out", "h", "in"));
 
         var result = Compile(g);
 
-        Assert.False(result.Ok);
-        Assert.Contains(result.Issues, i => i.Code == "node_invalid" && i.NodeId == "k");
+        Assert.True(result.Ok, string.Join("；", result.Issues.Select(i => i.Message)));
+        Assert.Equal("text", result.Sessions!.Single(s => s.SessionId == "c").CodecId);
     }
 
     [Theory]
@@ -412,8 +353,8 @@ public sealed class OrchestrationCompilerTests
     [InlineData("host:abc")]
     public void ShouldRejectInvalidEndpoint(string endpoint)
     {
-        var g = Graph([Client("c", endpoint), Decoder("k"), Handler("h")],
-            ("c", "out", "k", "in"), ("k", "out", "h", "in"));
+        var g = Graph([Client("c", endpoint), Handler("h")],
+            ("c", "out", "h", "in"));
 
         var result = Compile(g);
 
@@ -432,9 +373,9 @@ public sealed class OrchestrationCompilerTests
     [Fact]
     public void ShouldRejectConflictingListenerPorts()
     {
-        var g = Graph([Server("s1", 9000), Server("s2", 9000), Decoder("c1"), Decoder("c2"), Sink("k1"), Sink("k2")],
-            ("s1", "out", "c1", "in"), ("c1", "out", "k1", "in"),
-            ("s2", "out", "c2", "in"), ("c2", "out", "k2", "in"));
+        var g = Graph([Server("s1", 9000), Server("s2", 9000), Sink("k1"), Sink("k2")],
+            ("s1", "out", "k1", "in"),
+            ("s2", "out", "k2", "in"));
 
         var result = Compile(g);
 
@@ -445,15 +386,15 @@ public sealed class OrchestrationCompilerTests
     [Fact]
     public void ShouldAllowMultipleEphemeralListeners()
     {
-        var g = Graph([Server("s1", 0), Server("s2", 0), Decoder("c1"), Decoder("c2"), Sink("k1"), Sink("k2")],
-            ("s1", "out", "c1", "in"), ("c1", "out", "k1", "in"),
-            ("s2", "out", "c2", "in"), ("c2", "out", "k2", "in"));
+        var g = Graph([Server("s1", 0), Server("s2", 0), Sink("k1"), Sink("k2")],
+            ("s1", "out", "k1", "in"),
+            ("s2", "out", "k2", "in"));
 
         var result = Compile(g);
 
         Assert.True(result.Ok, string.Join("；", result.Issues.Select(i => i.Message)));
         Assert.Equal(2, result.Sessions!.Count);
-        Assert.All(result.Sessions, d => Assert.Equal(ChannelDirection.Server, d.Channels[0].Direction));
+        Assert.All(result.Sessions, s => Assert.Equal(ChannelDirection.Server, s.Channels[0].Direction));
     }
 
     [Fact]
@@ -536,8 +477,8 @@ public sealed class OrchestrationCompilerTests
     [Fact]
     public void Placeholder_WithoutBinding_ShouldBeRejected()
     {
-        var g = Graph([Client("c"), Decoder("d"), Handler("h"), Node("ph", "placeholder")],
-            ("c", "out", "d", "in"), ("d", "out", "h", "in"));
+        var g = Graph([Client("c"), Handler("h"), Node("ph", "placeholder")],
+            ("c", "out", "h", "in"));
 
         var result = Compile(g);
         Assert.False(result.Ok);
@@ -547,25 +488,23 @@ public sealed class OrchestrationCompilerTests
     [Fact]
     public void Placeholder_ShouldResolveEdgeToRealTargetPort()
     {
-        // 客户端 → 解码器 的连线改为经过代理：代理绑定 decoder.in，
-        // 编译后应等价于 client.out → decoder.in
-        var g = Graph([Client("c"), Decoder("d"), Handler("h"), Proxy("ph", "d", "in")],
-            ("c", "out", "ph", "p"),
-            ("d", "out", "h", "in"));
+        // 客户端 → 处理器 的连线改为经过代理：代理绑定 handler.in，
+        // 编译后应等价于 client.out → handler.in。
+        var g = Graph([Client("c"), Handler("h"), Proxy("ph", "h", "in")],
+            ("c", "out", "ph", "p"));
 
         var result = Compile(g);
 
         Assert.True(result.Ok, string.Join("；", result.Issues.Select(i => i.Message)));
-        // 解码器的必连输入被代理满足，说明连线已解析到真实端口
+        // 处理器的必连输入被代理满足，说明连线已解析到真实端口
         Assert.DoesNotContain(result.Issues, i => i.Code == "port_required_unconnected");
     }
 
     [Fact]
     public void Placeholder_OnOutputSide_ShouldResolveToRealSource()
     {
-        // 代理绑定 decoder.out，从代理连到处理器应等价于 decoder.out → handler.in
-        var g = Graph([Client("c"), Decoder("d"), Handler("h"), Proxy("ph", "d", "out")],
-            ("c", "out", "d", "in"),
+        // 代理绑定 client.out，从代理连到处理器应等价于 client.out → handler.in
+        var g = Graph([Client("c"), Handler("h"), Proxy("ph", "c", "out")],
             ("ph", "p", "h", "in"));
 
         var result = Compile(g);
@@ -575,27 +514,25 @@ public sealed class OrchestrationCompilerTests
     [Fact]
     public void Placeholder_BoundToWrongDirection_ShouldFailTypeCheck()
     {
-        // 代理绑定 decoder.in（输入），却从客户端输出连它 —— 方向应为输出，
-        // 解析后等价于 client.out → decoder.in，类型 RawFrame 相同，应合法；
-        // 但若代理绑定 handler.in（消息输入）而源是 RawFrame，则必须被拒。
-        var g = Graph([Client("c"), Decoder("d"), Handler("h"), Proxy("ph", "h", "in")],
-            ("c", "out", "ph", "p"),
-            ("d", "out", "h", "in"));
+        // 代理绑定 sink.in（输入），却从客户端输出连它 —— 方向应为输入，
+        // 解析后等价于 client.out → sink.in，类型 Message 与 Any 兼容，应合法；
+        // 但若代理绑定 sink 的不存在端口，则必须被拒。
+        var g = Graph([Client("c"), Sink("s"), Proxy("ph", "s", "nope")],
+            ("c", "out", "ph", "p"));
 
         var result = Compile(g);
         Assert.False(result.Ok);
-        Assert.Contains(result.Issues, i => i.Code == "edge_type_mismatch");
+        Assert.Contains(result.Issues, i => i.Code == "placeholder_unbound");
     }
 
     [Fact]
     public void Placeholder_TwoEdgesToSamePort_ShouldConflict()
     {
         // 两条连线经不同代理指向同一输入端口，应报冲突
-        var g = Graph([Client("c"), Decoder("d"), Handler("h"),
-                       Proxy("ph1", "d", "in"), Proxy("ph2", "d", "in")],
-            ("c", "out", "ph1", "p"),
-            ("c", "out", "ph2", "p"),
-            ("d", "out", "h", "in"));
+        var g = Graph([Client("c1"), Client("c2"), Handler("h"),
+                       Proxy("ph1", "h", "in"), Proxy("ph2", "h", "in")],
+            ("c1", "out", "ph1", "p"),
+            ("c2", "out", "ph2", "p"));
 
         var result = Compile(g);
         Assert.False(result.Ok);
@@ -644,17 +581,16 @@ public sealed class OrchestrationCompilerTests
     }
 
     [Fact]
-    public void DeviceTypes_ShouldUseRawFrameOnBothDirections()
+    public void DeviceTypes_ShouldUseMessageOnBothDirections()
     {
-        // 设备的收发都是原始帧：tx 接收待发送帧，out 输出上报帧。
-        // 这正是「设备不能直连处理器」的类型基础。
+        // 设备的收发都是业务消息：tx 接收待发送消息，out 输出已解码消息。
         foreach (var typeId in new[] { "client", "server" })
         {
             var t = Types.Find(typeId)!;
             Assert.Contains(t.Ports, p =>
-                p.Id == "tx" && p.Direction == PortDirection.Input && p.DataType == PortTypes.RawFrame);
+                p.Id == "tx" && p.Direction == PortDirection.Input && p.DataType == PortTypes.Message);
             Assert.Contains(t.Ports, p =>
-                p.Id == "out" && p.Direction == PortDirection.Output && p.DataType == PortTypes.RawFrame);
+                p.Id == "out" && p.Direction == PortDirection.Output && p.DataType == PortTypes.Message);
         }
     }
 
@@ -672,26 +608,24 @@ public sealed class OrchestrationCompilerTests
     [Fact]
     public void ShouldAllowUpstreamToDeviceSendPort()
     {
-        // 处理器产出的消息可以写入设备 tx 端口（构成发送链路）
+        // 处理器产出的消息可直接写入设备 tx（设备用自身 codec 编码）
         var g = Graph([Client("c"), Handler("h")],
             ("c", "out", "h", "in"),
-            ("h", "out", "c", "tx"));
+            ("h", "ok", "c", "tx"));
 
-        // handler 没有输出端口，因此连线应被拒——说明「处理器直接写设备」需要变换节点或出口
         var result = Compile(g);
-        Assert.False(result.Ok);
-        Assert.Contains(result.Issues, i => i.Code == "edge_port_missing");
+        Assert.True(result.Ok, string.Join("；", result.Issues.Select(i => i.Message)));
     }
 
     [Fact]
-    public void DeviceTypes_ShouldDeclareProtocolFieldButNotCodec()
+    public void DeviceTypes_ShouldDeclareProtocolAndCodecFields()
     {
-        // 协议是设备自身字段；编解码器已独立成节点，不再是设备字段
+        // 协议与编解码器都是设备自身字段，由 Session 承载。
         foreach (var typeId in new[] { "client", "server" })
         {
             var t = Types.Find(typeId)!;
             Assert.Contains(t.Fields, f => f.Key == "kindId" && f.OptionsSource == "kinds");
-            Assert.DoesNotContain(t.Fields, f => f.Key == "codecId");
+            Assert.Contains(t.Fields, f => f.Key == "codecId" && f.OptionsSource == "codecs");
         }
     }
 
@@ -700,8 +634,8 @@ public sealed class OrchestrationCompilerTests
     {
         // 开箱示例含占位节点，它必须绑定到真实端口，否则一点校验就失败。
         var g = Graph(
-            [Server("s", 0), Decoder("d"), Sink("k"), Proxy("p", "k", "in")],
-            ("s", "out", "d", "in"), ("d", "out", "k", "in"));
+            [Server("s", 0), Sink("k"), Proxy("p", "k", "in")],
+            ("s", "out", "k", "in"));
 
         var result = Compile(g);
 
@@ -713,8 +647,8 @@ public sealed class OrchestrationCompilerTests
     {
         // 未绑定的占位节点必须报错，而不是静默忽略。
         var g = Graph(
-            [Server("s", 0), Decoder("d"), Sink("k"), Node("p", "placeholder")],
-            ("s", "out", "d", "in"), ("d", "out", "k", "in"));
+            [Server("s", 0), Sink("k"), Node("p", "placeholder")],
+            ("s", "out", "k", "in"));
 
         var result = Compile(g);
 

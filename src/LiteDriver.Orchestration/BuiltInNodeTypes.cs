@@ -19,89 +19,6 @@ public static class BuiltInNodeTypes
     /// </para>
     /// </summary>
     /// <summary>
-    /// 解码器节点：原始帧 → 业务消息（上行链路）。
-    /// <para>
-    /// 与编码器<b>分开</b>：上行只负责把设备上报的帧解析成消息，
-    /// 下行只负责把消息序列化成帧。两者各自配置 codecId，
-    /// 因此上下行可以用不同编解码策略而互不耦合。
-    /// </para>
-    /// </summary>
-    public sealed class DecoderType : INodeType
-    {
-        public string TypeId => "decoder";
-
-        public string DisplayName => "解码器";
-
-        public string Description => "上行：原始帧 → 业务消息。只管解码，不参与下发。";
-
-        public bool IsSource => false;
-
-        public IReadOnlyList<PortSpec> Ports { get; } =
-        [
-            new PortSpec("in", "原始帧", PortDirection.Input, PortTypes.RawFrame, required: true),
-            new PortSpec("out", "业务消息", PortDirection.Output, PortTypes.Message)
-        ];
-
-        public IReadOnlyList<NodeField> Fields { get; } =
-        [
-            new NodeField("codecId", "解码器", NodeFieldKind.Select, "", "宿主注册的编解码器（解码侧）",
-                OptionsSource: "codecs")
-        ];
-
-        public string? Validate(GraphNode node, INodeTypeCatalogView catalog)
-        {
-            var codecId = node.Get("codecId").Trim();
-            if (codecId.Length == 0)
-            {
-                return "未选择解码器";
-            }
-
-            return catalog.HasCodec(codecId) ? null : $"编解码器 '{codecId}' 未注册";
-        }
-    }
-
-    /// <summary>
-    /// 编码器节点：业务消息 → 原始帧（下行链路）。
-    /// <para>
-    /// 与解码器分开，便于下行单独配置策略（例如不同的序列化版本），
-    /// 不会因为调整上行而影响下行。
-    /// </para>
-    /// </summary>
-    public sealed class EncoderType : INodeType
-    {
-        public string TypeId => "encoder";
-
-        public string DisplayName => "编码器";
-
-        public string Description => "下行：业务消息 → 原始帧。只管编码，不参与上报解析。";
-
-        public bool IsSource => false;
-
-        public IReadOnlyList<PortSpec> Ports { get; } =
-        [
-            new PortSpec("in", "业务消息", PortDirection.Input, PortTypes.Message, required: true),
-            new PortSpec("out", "原始帧", PortDirection.Output, PortTypes.RawFrame)
-        ];
-
-        public IReadOnlyList<NodeField> Fields { get; } =
-        [
-            new NodeField("codecId", "编码器", NodeFieldKind.Select, "", "宿主注册的编解码器（编码侧）",
-                OptionsSource: "codecs")
-        ];
-
-        public string? Validate(GraphNode node, INodeTypeCatalogView catalog)
-        {
-            var codecId = node.Get("codecId").Trim();
-            if (codecId.Length == 0)
-            {
-                return "未选择编码器";
-            }
-
-            return catalog.HasCodec(codecId) ? null : $"编解码器 '{codecId}' 未注册";
-        }
-    }
-
-    /// <summary>
     /// 客户端节点：主动拨号，是链路起点。
     /// <para>
     /// 协议与编解码器都是<b>节点自身属性</b>，不从外部节点拉线绑定：
@@ -121,14 +38,16 @@ public static class BuiltInNodeTypes
         public IReadOnlyList<PortSpec> Ports { get; } =
         [
             // 发送通道：接上游送来的原始帧，写入本设备 socket
-            new PortSpec("tx", "发送帧", PortDirection.Input, PortTypes.RawFrame),
-            // 上报：设备读到的裸帧，必须经编解码器才能变成业务消息
-            new PortSpec("out", "原始帧", PortDirection.Output, PortTypes.RawFrame)
+            new PortSpec("tx", "发送消息", PortDirection.Input, PortTypes.Message),
+            // 上报：设备帧经 Session 内置 codec 解码后的业务消息
+            new PortSpec("out", "业务消息", PortDirection.Output, PortTypes.Message)
         ];
 
         public IReadOnlyList<NodeField> Fields { get; } =
         [
             new NodeField("kindId", "协议", NodeFieldKind.Select, "", "本设备使用的帧格式", OptionsSource: "kinds"),
+            new NodeField("codecId", "编解码器", NodeFieldKind.Select, "",
+                "一个 Session 只有一个编解码器，同时负责上行解码与下行编码", OptionsSource: "codecs"),
             new NodeField("endpoints", "端点", NodeFieldKind.Lines, "127.0.0.1:502", "每行一个 host:port"),
             new NodeField("retryInitialMs", "初始退避 ms", NodeFieldKind.Number, "500"),
             new NodeField("retryMaxMs", "退避上限 ms", NodeFieldKind.Number, "30000"),
@@ -195,13 +114,15 @@ public static class BuiltInNodeTypes
         public IReadOnlyList<PortSpec> Ports { get; } =
         [
             // 发送通道：接上游送来的原始帧，广播给本监听端点的全部入站会话
-            new PortSpec("tx", "发送帧", PortDirection.Input, PortTypes.RawFrame),
-            new PortSpec("out", "原始帧", PortDirection.Output, PortTypes.RawFrame)
+            new PortSpec("tx", "发送消息", PortDirection.Input, PortTypes.Message),
+            new PortSpec("out", "业务消息", PortDirection.Output, PortTypes.Message)
         ];
 
         public IReadOnlyList<NodeField> Fields { get; } =
         [
             new NodeField("kindId", "协议", NodeFieldKind.Select, "", "本监听端点使用的帧格式", OptionsSource: "kinds"),
+            new NodeField("codecId", "编解码器", NodeFieldKind.Select, "",
+                "一个 Session 只有一个编解码器，同时负责上行解码与下行编码", OptionsSource: "codecs"),
             new NodeField("host", "监听地址", NodeFieldKind.Text, "0.0.0.0"),
             new NodeField("port", "端口", NodeFieldKind.Number, "0", "0 表示由系统分配"),
             new NodeField("sessionMode", "会话模式", NodeFieldKind.Select, "replace",

@@ -35,7 +35,7 @@ public sealed class OrchestrationEngineTests
         ],
         sinks: [new ComponentRegistration("queue", "内存队列", "送入内存队列")]);
 
-    /// <summary>最简可编译图：服务端 → 解码器 → 出口。</summary>
+    /// <summary>最简可编译图：服务端节点内置 codec，out 输出 IMessage 直连 sink.in。</summary>
     private static OrchestrationGraph GraphFor(int port) => new()
     {
         Nodes =
@@ -46,15 +46,11 @@ public sealed class OrchestrationEngineTests
                 Settings = new Dictionary<string, string>(StringComparer.Ordinal)
                 {
                     ["kindId"] = "length-prefix",
+                    ["codecId"] = "text",
                     ["host"] = "127.0.0.1",
                     ["port"] = port.ToString(System.Globalization.CultureInfo.InvariantCulture),
                     ["maxSessions"] = "4"
                 }
-            },
-            new GraphNode
-            {
-                Id = "dec", NodeType = "decoder", Label = "解码", X = 380, Y = 40,
-                Settings = new Dictionary<string, string>(StringComparer.Ordinal) { ["codecId"] = "text" }
             },
             new GraphNode
             {
@@ -64,8 +60,7 @@ public sealed class OrchestrationEngineTests
         ],
         Edges =
         [
-            new GraphEdge { Id = "e1", From = "srv", FromPort = "out", To = "dec", ToPort = "in" },
-            new GraphEdge { Id = "e2", From = "dec", FromPort = "out", To = "snk", ToPort = "in" }
+            new GraphEdge { Id = "e1", From = "srv", FromPort = "out", To = "snk", ToPort = "in" }
         ]
     };
 
@@ -173,7 +168,8 @@ public sealed class OrchestrationEngineTests
     [Fact]
     public async Task Should_RejectGraphWithUnconnectedRequiredPort()
     {
-        // 删掉设备节点会让下游解码器失去输入，必须被拒而不是带病应用。
+        // 新模型没有独立 codec 节点：sink 的必连输入必须接设备 out，
+        // 删除设备后只剩孤立出口节点，必须被拒而不是带病应用。
         await using var engine = NewEngine();
         await engine.ApplyAsync(GraphFor(0));
 
@@ -183,16 +179,11 @@ public sealed class OrchestrationEngineTests
             [
                 new GraphNode
                 {
-                    Id = "dec", NodeType = "decoder", Label = "解码",
-                    Settings = new Dictionary<string, string>(StringComparer.Ordinal) { ["codecId"] = "text" }
-                },
-                new GraphNode
-                {
                     Id = "snk", NodeType = "sink", Label = "出口",
                     Settings = new Dictionary<string, string>(StringComparer.Ordinal) { ["sinkId"] = "queue" }
                 }
             ],
-            Edges = [new GraphEdge { Id = "e2", From = "dec", FromPort = "out", To = "snk", ToPort = "in" }]
+            Edges = []
         };
 
         var report = await engine.ApplyAsync(broken);
@@ -301,6 +292,7 @@ public sealed class OrchestrationEngineTests
         // 导出的会话配置里必须带上这两个参数。
         var document = engine.ExportDocument("k");
         var descriptor = Assert.Single(document.Sessions!);
+        Assert.Equal("text", descriptor.CodecId);
         Assert.NotNull(descriptor.KindSettings);
         Assert.Equal(4, descriptor.KindSettings!.Value.GetProperty("prefixBytes").GetInt32());
         Assert.False(descriptor.KindSettings!.Value.GetProperty("bigEndian").GetBoolean());
@@ -317,6 +309,8 @@ public sealed class OrchestrationEngineTests
 
         var descriptor = Assert.Single(engine.ExportDocument("n").Sessions!);
         Assert.Null(descriptor.KindSettings);
+        // codecId 来自设备节点自身，Session 内置编解码器同时服务上下行。
+        Assert.Equal("text", descriptor.CodecId);
     }
 
     [Fact]
@@ -341,6 +335,7 @@ public sealed class OrchestrationEngineTests
         var descriptor = Assert.Single(engine.ExportDocument("c").Sessions!);
         // 图上没填 prefixBytes，就不该生成 KindSettings。
         Assert.Null(descriptor.KindSettings);
+        Assert.Equal("text", descriptor.CodecId);
     }
 
     /// <summary>
@@ -376,7 +371,7 @@ public sealed class OrchestrationEngineTests
         return body;
     }
 
-    /// <summary>构造 服务端 → 解码器 → [中间节点] → 编码器 → 服务端.tx 的图。</summary>
+    /// <summary>构造 服务端.out → [中间节点] → 服务端.tx 的闭环图。</summary>
     private static OrchestrationGraph LoopGraph(GraphNode? middle, string middleOutPort = "ok")
     {
         var nodes = new List<GraphNode>
@@ -386,38 +381,25 @@ public sealed class OrchestrationEngineTests
                 Id = "srv", NodeType = "server", Label = "服务端",
                 Settings = new Dictionary<string, string>(StringComparer.Ordinal)
                 {
-                    ["kindId"] = "length-prefix", ["host"] = "127.0.0.1", ["port"] = "0", ["maxSessions"] = "4"
+                    ["kindId"] = "length-prefix", ["codecId"] = "text",
+                    ["host"] = "127.0.0.1", ["port"] = "0", ["maxSessions"] = "4"
                 }
-            },
-            new()
-            {
-                Id = "dec", NodeType = "decoder", Label = "解码",
-                Settings = new Dictionary<string, string>(StringComparer.Ordinal) { ["codecId"] = "text" }
-            },
-            new()
-            {
-                Id = "enc", NodeType = "encoder", Label = "编码",
-                Settings = new Dictionary<string, string>(StringComparer.Ordinal) { ["codecId"] = "text" }
             }
         };
 
-        var edges = new List<GraphEdge>
-        {
-            new() { Id = "e1", From = "srv", FromPort = "out", To = "dec", ToPort = "in" },
-            new() { Id = "e4", From = "enc", FromPort = "out", To = "srv", ToPort = "tx" }
-        };
+        var edges = new List<GraphEdge>();
 
         if (middle is null)
         {
-            edges.Add(new GraphEdge { Id = "e2", From = "dec", FromPort = "out", To = "enc", ToPort = "in" });
+            edges.Add(new GraphEdge { Id = "e1", From = "srv", FromPort = "out", To = "srv", ToPort = "tx" });
         }
         else
         {
             nodes.Add(middle);
-            edges.Add(new GraphEdge { Id = "e2", From = "dec", FromPort = "out", To = middle.Id, ToPort = "in" });
+            edges.Add(new GraphEdge { Id = "e1", From = "srv", FromPort = "out", To = middle.Id, ToPort = "in" });
             edges.Add(new GraphEdge
             {
-                Id = "e3", From = middle.Id, FromPort = middleOutPort, To = "enc", ToPort = "in"
+                Id = "e2", From = middle.Id, FromPort = middleOutPort, To = "srv", ToPort = "tx"
             });
         }
 
@@ -513,13 +495,9 @@ public sealed class OrchestrationEngineTests
                     Id = "srv", NodeType = "server", Label = "服务端",
                     Settings = new Dictionary<string, string>(StringComparer.Ordinal)
                     {
-                        ["kindId"] = "length-prefix", ["host"] = "127.0.0.1", ["port"] = "0", ["maxSessions"] = "4"
+                        ["kindId"] = "length-prefix", ["codecId"] = "text",
+                        ["host"] = "127.0.0.1", ["port"] = "0", ["maxSessions"] = "4"
                     }
-                },
-                new()
-                {
-                    Id = "dec", NodeType = "decoder", Label = "解码",
-                    Settings = new Dictionary<string, string>(StringComparer.Ordinal) { ["codecId"] = "text" }
                 },
                 new()
                 {
@@ -529,8 +507,7 @@ public sealed class OrchestrationEngineTests
             ],
             Edges =
             [
-                new() { Id = "e1", From = "srv", FromPort = "out", To = "dec", ToPort = "in" },
-                new() { Id = "e2", From = "dec", FromPort = "out", To = "snk", ToPort = "in" }
+                new() { Id = "e1", From = "srv", FromPort = "out", To = "snk", ToPort = "in" }
             ]
         };
 
@@ -571,7 +548,7 @@ public sealed class OrchestrationEngineTests
     [Fact]
     public async Task Should_NotDoubleFrameWhenEncoding()
     {
-        // encoder 产出纯载荷，写回时由分帧器统一加头，不能出现两层前缀。
+        // Session 内置 codec 编码纯载荷，写回时由分帧器统一加头，不能出现两层前缀。
         await using var engine = FlowEngine();
         var report = await engine.ApplyAsync(LoopGraph(middle: null));
         Assert.True(report.Ok);
@@ -812,16 +789,22 @@ public sealed class OrchestrationEngineTests
     [Fact]
     public async Task Should_NotReportPhantomBytesFromIntermediateNodes()
     {
-        // 手动处理路由的结果里，中间节点（encoder/transform/sink）不应虚报 Sent 0B。
+        // 手动处理路由的结果里，中间节点（transform/sink）不应虚报 Sent 0B。
         // 真实写出只由末尾设备节点报告，否则页面会显示「已路由」但什么都没发。
-        await using var engine = FlowEngine();
-        var report = await engine.ApplyAsync(LoopGraph(middle: null));
+        await using var engine = FlowEngine(handler: new ComponentRegistration(
+            "echo", "放行", "测试",
+            Handler: static ctx => ValueTask.FromResult(FlowResult.Ok(ctx.Text))));
+        var report = await engine.ApplyAsync(LoopGraph(new GraphNode
+        {
+            Id = "h", NodeType = "handler", Label = "处理",
+            Settings = new Dictionary<string, string>(StringComparer.Ordinal) { ["handlerId"] = "echo" }
+        }));
         Assert.True(report.Ok);
 
-        var results = await engine.ProcessTextAsync("srv", "x");
+        var results = await engine.ProcessTextAsync("h", "x");
         // 图里 srv 既是入口也是出口；结果不应含中间节点的 0B 成功记录。
         Assert.DoesNotContain(results, r => r.BytesWritten == 0 && r.Ok &&
-                                            r.NodeId is "dec" or "enc" or "tr" or "snk");
+                                             r.NodeId is "h" or "tr" or "snk");
     }
 
     [Fact]
@@ -837,8 +820,8 @@ public sealed class OrchestrationEngineTests
     [Fact]
     public async Task Should_RouteThroughPlaceholderProxy()
     {
-        // 占位节点代理设备的 tx 端口：处理器→编码器→占位 必须能路由到设备。
-        // 此前手动路由不认识 placeholder，报「输出 ok 未连接任何下游」。
+        // 占位节点仍按 targetNode/targetPort 绑定设备 tx；codec 在设备节点内，
+        // 链路是 handler.ok → 占位 → srv.tx，手动路由必须解析占位真实端口。
         await using var engine = FlowEngine(handler: new ComponentRegistration(
             "passthrough", "放行", "测试",
             Handler: static ctx => ValueTask.FromResult(FlowResult.Ok(ctx.Text))));
@@ -852,24 +835,14 @@ public sealed class OrchestrationEngineTests
                     Id = "src", NodeType = "server", Label = "入口",
                     Settings = new Dictionary<string, string>(StringComparer.Ordinal)
                     {
-                        ["kindId"] = "length-prefix", ["host"] = "127.0.0.1",
+                        ["kindId"] = "length-prefix", ["codecId"] = "text", ["host"] = "127.0.0.1",
                         ["port"] = "0", ["maxSessions"] = "4"
                     }
                 },
                 new()
                 {
-                    Id = "dec", NodeType = "decoder", Label = "解码",
-                    Settings = new Dictionary<string, string>(StringComparer.Ordinal) { ["codecId"] = "text" }
-                },
-                new()
-                {
                     Id = "h", NodeType = "handler", Label = "处理",
                     Settings = new Dictionary<string, string>(StringComparer.Ordinal) { ["handlerId"] = "passthrough" }
-                },
-                new()
-                {
-                    Id = "enc", NodeType = "encoder", Label = "编码",
-                    Settings = new Dictionary<string, string>(StringComparer.Ordinal) { ["codecId"] = "text" }
                 },
                 new()
                 {
@@ -884,17 +857,15 @@ public sealed class OrchestrationEngineTests
                     Id = "srv", NodeType = "server", Label = "服务端",
                     Settings = new Dictionary<string, string>(StringComparer.Ordinal)
                     {
-                        ["kindId"] = "length-prefix", ["host"] = "127.0.0.1",
+                        ["kindId"] = "length-prefix", ["codecId"] = "text", ["host"] = "127.0.0.1",
                         ["port"] = "0", ["maxSessions"] = "4"
                     }
                 }
             ],
             Edges =
             [
-                new() { Id = "es", From = "src", FromPort = "out", To = "dec", ToPort = "in" },
-                new() { Id = "e0", From = "dec", FromPort = "out", To = "h", ToPort = "in" },
-                new() { Id = "e1", From = "h", FromPort = "ok", To = "enc", ToPort = "in" },
-                new() { Id = "e2", From = "enc", FromPort = "out", To = "proxy", ToPort = "in" }
+                new() { Id = "es", From = "src", FromPort = "out", To = "h", ToPort = "in" },
+                new() { Id = "e1", From = "h", FromPort = "ok", To = "proxy", ToPort = "in" }
             ]
         };
 
@@ -925,7 +896,7 @@ public sealed class OrchestrationEngineTests
                     Id = "cmd", NodeType = "client", Label = "下发通道",
                     Settings = new Dictionary<string, string>(StringComparer.Ordinal)
                     {
-                        ["sessionId"] = "device-1", ["kindId"] = "length-prefix",
+                        ["sessionId"] = "device-1", ["kindId"] = "length-prefix", ["codecId"] = "text",
                         ["endpoints"] = "127.0.0.1:502"
                     }
                 },
@@ -934,7 +905,7 @@ public sealed class OrchestrationEngineTests
                     Id = "report", NodeType = "server", Label = "上报通道",
                     Settings = new Dictionary<string, string>(StringComparer.Ordinal)
                     {
-                        ["sessionId"] = "device-1", ["kindId"] = "length-prefix",
+                        ["sessionId"] = "device-1", ["kindId"] = "length-prefix", ["codecId"] = "text",
                         ["host"] = "127.0.0.1", ["port"] = "0"
                     }
                 },
@@ -943,7 +914,7 @@ public sealed class OrchestrationEngineTests
                     Id = "other", NodeType = "client", Label = "另一台设备",
                     Settings = new Dictionary<string, string>(StringComparer.Ordinal)
                     {
-                        ["kindId"] = "length-prefix", ["endpoints"] = "127.0.0.1:503"
+                        ["kindId"] = "length-prefix", ["codecId"] = "text", ["endpoints"] = "127.0.0.1:503"
                     }
                 }
             ]
@@ -961,6 +932,9 @@ public sealed class OrchestrationEngineTests
         Assert.Contains(device.Channels, c => c.ChannelId == "cmd" && c.Direction == ChannelDirection.Client);
         Assert.Contains(device.Channels, c => c.ChannelId == "report" && c.Direction == ChannelDirection.Server);
         Assert.Equal("cmd", device.DefaultWriteChannelId);
+
+        // Session 内置 codec 来自设备节点 codecId，两个通道共用同一个 Session codec。
+        Assert.Equal("text", device.CodecId);
     }
 
     [Fact]
@@ -1020,5 +994,25 @@ public sealed class OrchestrationEngineTests
         // 节点卡片必须显示设备归属与通道方向。
         Assert.Contains("设备 Session", html);
         Assert.Contains("通道方向", html);
+    }
+
+    [Fact]
+    public async Task Should_ResolveCodecFromDeviceNodeNotEncoderNode()
+    {
+        // 一个 Session 只有一个 codec；手动发送必须从设备节点自身的 codecId 解析，
+        // 不再依赖已被删除的 encoder 节点。
+        await using var engine = NewEngine();
+        var graph = GraphFor(0);
+
+        var report = await engine.ApplyAsync(graph);
+        Assert.True(report.Ok, string.Join("；", report.Issues.Select(i => i.Message)));
+
+        var descriptor = Assert.Single(engine.ExportDocument("c").Sessions!);
+        Assert.Equal("text", descriptor.CodecId);
+
+        // 设备节点的图上没有 encoder 节点，但 SendAsync 仍能解析到 codec。
+        Assert.DoesNotContain(graph.Nodes, n => n.NodeType is "decoder" or "encoder");
+        var result = await engine.SendTextAsync("srv", "hello");
+        Assert.NotEqual(SendStatus.NoCodec, result.Status);
     }
 }

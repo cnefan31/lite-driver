@@ -520,44 +520,35 @@ public sealed class OrchestrationEngine : IAsyncDisposable, INodeTypeCatalogView
     }
 
     /// <summary>
-    /// 入站帧的完整数据流：帧 → 业务消息 → 各节点处理 → 帧 → 写回下游设备。
+    /// 入站帧的完整数据流：设备上报 → 该 Session 的 codec 解码 → 业务节点处理 →
+    /// 目标 Session 的 codec 编码 → 写出。
     /// <para>
-    /// 遍历顺序是「按边前进」：每条边的起点节点执行自己的转换，再走到终点。
-    /// 每种节点按自身配置执行：<c>decoder</c> 解帧、<c>transform</c> 改写、
-    /// <c>handler</c> 决定走哪个输出、<c>encoder</c> 编帧、<c>sink</c> 落地。
-    /// 走到设备节点即写回，链路结束。
+    /// 编解码器是 Session 的内部能力（一个 Session 只有一个 codec），
+    /// 因此编解码发生在设备节点上，不再需要独立的解码器/编码器节点。
     /// </para>
     /// </summary>
     private async ValueTask HandleInboundAsync(SessionMessage message, CancellationToken ct)
     {
         var graph = CurrentGraph;
-        var current = graph.Nodes.FirstOrDefault(n =>
+        var entry = graph.Nodes.FirstOrDefault(n =>
             string.Equals(n.Id, message.ChannelId, StringComparison.Ordinal));
-        if (current is null)
+        if (entry is null || entry.NodeType is not ("client" or "server"))
         {
             return;
         }
 
-        var payload = message.Payload;
-        var flowText = "";
-        var isMessage = false;
+        // 入口设备用自身 codec 把帧解成文本消息。
+        var flowText = DecodeWithSessionCodec(entry, message.Payload);
+        var current = entry;
         var guard = 0;
 
         while (guard++ < 64)
         {
-            // 1) 执行当前节点自己的转换（入口设备节点无需转换）。
-            var (exitPort, stop) = await ApplyNodeAsync(current, message, ct,
-                () => (payload, flowText, isMessage),
-                (p, t, m) => { payload = p; flowText = t; isMessage = m; }).ConfigureAwait(false);
-            if (stop)
-            {
-                return;
-            }
-
-            // 2) 沿该节点的输出端口找下一跳。
+            var step = await ApplyNodeAsync(current, flowText, message, ct).ConfigureAwait(false);
+            flowText = step.Text;
             var edge = graph.Edges.FirstOrDefault(e =>
                 string.Equals(e.From, current.Id, StringComparison.Ordinal) &&
-                string.Equals(e.FromPort, exitPort, StringComparison.Ordinal));
+                string.Equals(e.FromPort, step.Port, StringComparison.Ordinal));
             if (edge is null)
             {
                 return;
@@ -569,28 +560,20 @@ public sealed class OrchestrationEngine : IAsyncDisposable, INodeTypeCatalogView
                 return;
             }
 
-            // 3) 占位节点是端口代理：解析到它绑定的真实设备再写回。
-            //    否则链路在 placeholder 处静默断开，表现为有连线却不生效。
             if (next.NodeType == "placeholder")
             {
                 var boundId = next.Get("targetNode");
-                var bound = graph.Nodes.FirstOrDefault(n =>
-                    string.Equals(n.Id, boundId, StringComparison.Ordinal));
-                if (bound is null || bound.NodeType is not ("client" or "server"))
+                next = graph.Nodes.FirstOrDefault(n => string.Equals(n.Id, boundId, StringComparison.Ordinal));
+                if (next is null || next.NodeType is not ("client" or "server"))
                 {
                     return;
                 }
-
-                await ForwardToDeviceAsync(bound, payload, alreadyFramed: !isMessage && flowText.Length == 0, ct)
-                    .ConfigureAwait(false);
-                return;
             }
 
-            // 4) 到设备节点：写回后结束。
             if (next.NodeType is "client" or "server")
             {
-                await ForwardToDeviceAsync(next, payload, alreadyFramed: !isMessage && flowText.Length == 0, ct)
-                    .ConfigureAwait(false);
+                // 出口设备用自身 codec 编码后写出。
+                await ForwardToDeviceAsync(next, flowText, ct).ConfigureAwait(false);
                 return;
             }
 
@@ -598,47 +581,18 @@ public sealed class OrchestrationEngine : IAsyncDisposable, INodeTypeCatalogView
         }
     }
 
-    /// <summary>
-    /// 执行单个中间节点的转换。
-    /// <paramref name="read"/> 取当前载荷与状态，<paramref name="write"/> 回写更新后的状态。
-    /// 返回该节点的输出端口与是否需要终止链路。
-    /// </summary>
-    private async ValueTask<(string ExitPort, bool Stop)> ApplyNodeAsync(
-        GraphNode node,
-        SessionMessage message,
-        CancellationToken ct,
-        Func<(ReadOnlyMemory<byte> Payload, string Text, bool IsMessage)> read,
-        Action<ReadOnlyMemory<byte>, string, bool> write)
-    {
-        var (payload, flowText, isMessage) = read();
+    /// <summary>单个中间节点的执行结果：输出端口与改写后的文本。</summary>
+    private readonly record struct FlowStep(string Port, string Text);
 
+    /// <summary>执行变换 / 处理 / 出口节点；编解码已移入设备节点。</summary>
+    private async ValueTask<FlowStep> ApplyNodeAsync(
+        GraphNode node,
+        string flowText,
+        SessionMessage message,
+        CancellationToken ct)
+    {
         switch (node.NodeType)
         {
-            case "decoder":
-            {
-                var codec = ResolveCodec(node, ConnectionDirection.Server);
-                if (codec is not null && !isMessage)
-                {
-                    try
-                    {
-                        flowText = MessageToText(codec.Decode(payload.Span));
-                        isMessage = true;
-                    }
-                    catch (PayloadDecodeException)
-                    {
-                        // 解不开按原始字节继续，链路不断。
-                        flowText = System.Text.Encoding.UTF8.GetString(payload.Span);
-                    }
-                }
-                else
-                {
-                    flowText = System.Text.Encoding.UTF8.GetString(payload.Span);
-                }
-
-                write(payload, flowText, isMessage);
-                return ("out", false);
-            }
-
             case "transform":
             {
                 var reg = FindTransform(node.Get("transformId"));
@@ -646,48 +600,22 @@ public sealed class OrchestrationEngine : IAsyncDisposable, INodeTypeCatalogView
                 {
                     var ctx = new FlowContext
                     {
-                        NodeId = node.Id,
-                        ComponentId = reg.Id,
-                        Parameter = node.Get("expression"),
-                        Text = flowText,
-                        ChannelId = message.ChannelId,
-                        CancellationToken = ct
+                        NodeId = node.Id, ComponentId = reg.Id,
+                        Parameter = node.Get("expression"), Text = flowText,
+                        ChannelId = message.ChannelId, CancellationToken = ct
                     };
                     await reg.Transform(ctx).ConfigureAwait(false);
                     flowText = ctx.Text;
                 }
 
-                write(payload, flowText, isMessage);
-                return ("out", false);
+                return new FlowStep("out", flowText);
             }
 
             case "handler":
             {
-                // 与页面「模拟处理」共用同一处委托调用，结论与内容改写两条路径一致。
                 var (verdict, processed) = await InvokeHandlerAsync(
                     node, flowText, message.ChannelId, ct).ConfigureAwait(false);
-                flowText = processed;
-                write(payload, flowText, isMessage);
-                return (VerdictPort(verdict), false);
-            }
-
-            case "encoder":
-            {
-                var codec = ResolveCodec(node, ConnectionDirection.Client);
-                if (codec is not null && isMessage)
-                {
-                    var buffer = new System.Buffers.ArrayBufferWriter<byte>();
-                    codec.Encode(TextToMessage(codec, flowText), buffer);
-                    payload = buffer.WrittenSpan.ToArray();
-                }
-                else
-                {
-                    payload = System.Text.Encoding.UTF8.GetBytes(flowText);
-                }
-
-                isMessage = false;
-                write(payload, flowText, isMessage);
-                return ("out", false);
+                return new FlowStep(VerdictPort(verdict), processed);
             }
 
             case "sink":
@@ -697,22 +625,37 @@ public sealed class OrchestrationEngine : IAsyncDisposable, INodeTypeCatalogView
                 {
                     var ctx = new FlowContext
                     {
-                        NodeId = node.Id,
-                        ComponentId = reg.Id,
-                        Parameter = node.Get("target"),
-                        Text = flowText,
-                        ChannelId = message.ChannelId,
-                        CancellationToken = ct
+                        NodeId = node.Id, ComponentId = reg.Id,
+                        Parameter = node.Get("target"), Text = flowText,
+                        ChannelId = message.ChannelId, CancellationToken = ct
                     };
                     await reg.Sink(ctx).ConfigureAwait(false);
                 }
 
-                return ("in", true);   // 出口是终点
+                return new FlowStep("in", flowText);
             }
 
             default:
-                // 设备节点与占位等不在此执行。
-                return ("out", false);
+                return new FlowStep("out", flowText);
+        }
+    }
+
+    /// <summary>用设备节点自身的 codec 把入站帧解成文本。</summary>
+    private string DecodeWithSessionCodec(GraphNode device, ReadOnlyMemory<byte> frame)
+    {
+        var codec = ResolveCodec(device, ConnectionDirection.Server);
+        if (codec is null)
+        {
+            return System.Text.Encoding.UTF8.GetString(frame.Span);
+        }
+
+        try
+        {
+            return MessageToText(codec.Decode(frame.Span));
+        }
+        catch (PayloadDecodeException)
+        {
+            return System.Text.Encoding.UTF8.GetString(frame.Span);
         }
     }
 
@@ -789,23 +732,15 @@ public sealed class OrchestrationEngine : IAsyncDisposable, INodeTypeCatalogView
             : _sinks.FirstOrDefault(s => string.Equals(s.Id, id, StringComparison.Ordinal));
 
     /// <summary>
-    /// 把当前内容写回某个设备节点的发送通道。
-    /// <para>
-    /// <paramref name="alreadyFramed"/> 为 <c>true</c> 表示载荷已含协议头（未经 encoder
-    /// 改写，直接透传），此时走原始帧写入；否则交给会话的分帧器统一加头，
-    /// 避免双重前缀。
-    /// </para>
+    /// 把当前文本写回某个设备节点：用该设备的 codec 编码，再由协议分帧器加头写出。
     /// </summary>
     private async ValueTask ForwardToDeviceAsync(
         GraphNode deviceNode,
-        ReadOnlyMemory<byte> payload,
-        bool alreadyFramed,
+        string text,
         CancellationToken ct)
     {
-        var sessionId = string.IsNullOrWhiteSpace(deviceNode.Get("deviceId"))
-            ? deviceNode.Get("listenerId")
-            : deviceNode.Get("deviceId");
-        if (string.IsNullOrWhiteSpace(sessionId))
+        var sessionId = deviceNode.Get("sessionId").Trim();
+        if (sessionId.Length == 0)
         {
             sessionId = deviceNode.Id;
         }
@@ -817,15 +752,19 @@ public sealed class OrchestrationEngine : IAsyncDisposable, INodeTypeCatalogView
 
         try
         {
-            if (alreadyFramed)
+            // 用目标设备的 codec 把文本编码成载荷，再由协议分帧器加头写出。
+            var codec = ResolveCodec(deviceNode, ConnectionDirection.Client);
+            if (codec is null)
             {
-                await target.SendFrameAsync(sessionId, payload, ct).ConfigureAwait(false);
+                await target.SendPayloadAsync(deviceNode.Id, System.Text.Encoding.UTF8.GetBytes(text), ct)
+                    .ConfigureAwait(false);
+                return;
             }
-            else
-            {
-                // 纯载荷：让会话按它自己的协议加头后写出。
-                await target.SendPayloadAsync(sessionId, payload, ct).ConfigureAwait(false);
-            }
+
+            var buffer = new System.Buffers.ArrayBufferWriter<byte>();
+            codec.Encode(TextToMessage(codec, text), buffer);
+            await target.SendPayloadAsync(deviceNode.Id, buffer.WrittenSpan.ToArray(), ct)
+                .ConfigureAwait(false);
         }
         catch (Exception)
         {
@@ -935,18 +874,6 @@ public sealed class OrchestrationEngine : IAsyncDisposable, INodeTypeCatalogView
                 continue;
             }
 
-            if (target.NodeType == "encoder")
-            {
-                // 编码器：把消息序列化成原始帧，继续传给下游设备
-                foreach (var next in graph.Edges.Where(e => e.From == target.Id &&
-                                                            string.Equals(e.FromPort, "out", StringComparison.Ordinal)))
-                {
-                    pending.Enqueue((next.To, "out"));
-                }
-
-                // 编码器只是转发节点，真正的编码与写出由下游设备节点完成。
-                continue;
-            }
         }
 
         if (results.Count == 0)
@@ -1056,54 +983,14 @@ public sealed class OrchestrationEngine : IAsyncDisposable, INodeTypeCatalogView
     }
 
     /// <summary>
-    /// 找到连到某个设备节点 tx 的上游<b>编码器</b>节点的 codecId。
-    /// 编码器与解码器已拆分，设备的发送编码只取决于下行链路。
+    /// 取设备节点自身的 codecId。一个 Session 只有一个 codec，
+    /// 同时负责上行解码与下行编码，不再从 tx 上游的编码器节点解析。
     /// </summary>
-    private string? FindCodecForDevice(OrchestrationGraph graph, GraphNode device)
+    private static string? FindCodecForDevice(OrchestrationGraph graph, GraphNode device)
     {
-        // 设备 tx ← 某节点 out。直接连到的应是 encoder；
-        // 也可能连到占位节点——它代理该设备的 tx 端口，此时 encoder 在占位的上游。
-        // 先找直接连到设备 tx 的节点；没有时再找绑定到该设备 tx 的占位节点。
-        var edge = graph.Edges.FirstOrDefault(e =>
-            string.Equals(e.To, device.Id, StringComparison.Ordinal) &&
-            string.Equals(e.ToPort, "tx", StringComparison.Ordinal));
-
-        GraphNode? upstream;
-        if (edge is not null)
-        {
-            upstream = graph.Nodes.FirstOrDefault(n => n.Id == edge.From);
-        }
-        else
-        {
-            // 占位节点通过 targetNode/targetPort 绑定设备端口，不是图边。
-            var proxy = graph.Nodes.FirstOrDefault(n =>
-                n.NodeType == "placeholder" &&
-                string.Equals(n.Get("targetNode"), device.Id, StringComparison.Ordinal) &&
-                string.Equals(n.Get("targetPort"), "tx", StringComparison.Ordinal));
-            if (proxy is null)
-            {
-                return null;
-            }
-
-            var proxyEdge = graph.Edges.FirstOrDefault(e =>
-                string.Equals(e.To, proxy.Id, StringComparison.Ordinal));
-            upstream = proxyEdge is null
-                ? null
-                : graph.Nodes.FirstOrDefault(n => n.Id == proxyEdge.From);
-        }
-
-        if (upstream is null)
-        {
-            return null;
-        }
-
-        if (upstream.NodeType == "encoder")
-        {
-            var codecId = upstream.Get("codecId").Trim();
-            return codecId.Length == 0 ? null : codecId;
-        }
-
-        return null;
+        _ = graph;
+        var codecId = device.Get("codecId").Trim();
+        return codecId.Length == 0 ? null : codecId;
     }
 
     /// <summary>
@@ -1178,12 +1065,12 @@ public sealed class OrchestrationEngine : IAsyncDisposable, INodeTypeCatalogView
             return NodeSendResult.Fail(SendStatus.NotReady, nodeId, "编排引擎尚未运行");
         }
 
-        // 编解码器是独立节点：从设备 tx 的上游 codec 节点解析其 codecId
+        // 编解码器是 Session 自身属性，一个 Session 只有一个 codec。
         var codecId = FindCodecForDevice(graph, node);
         if (codecId is null)
         {
             return NodeSendResult.Fail(
-                SendStatus.NoCodec, nodeId, "该设备的发送通道未连接编码器节点（tx 的上游缺少 encoder）");
+                SendStatus.NoCodec, nodeId, "该设备节点未配置 codecId");
         }
 
         var registration = _codecs.FirstOrDefault(
@@ -1277,12 +1164,12 @@ public sealed class OrchestrationEngine : IAsyncDisposable, INodeTypeCatalogView
             return NodeSendResult.Fail(SendStatus.InvalidNode, nodeId, $"节点 '{nodeId}' 不存在或不是设备节点");
         }
 
-        // 编解码器是独立节点：从设备 tx 的上游 codec 节点解析
+        // 编解码器是 Session 的属性，直接从设备节点读取
         var codecId = FindCodecForDevice(graph, node);
         if (codecId is null)
         {
             return NodeSendResult.Fail(
-                SendStatus.NoCodec, nodeId, "该设备的发送通道未连接编码器节点");
+                SendStatus.NoCodec, nodeId, "该设备节点未配置 codecId");
         }
 
         var registration = _codecs.FirstOrDefault(

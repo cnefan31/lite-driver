@@ -259,8 +259,6 @@ public static class GraphCompiler
     /// <summary>默认节点类型目录（八个内置类型，其中 placeholder 仅作布局代理）。</summary>
     public static NodeTypeCatalog DefaultNodeTypes() => new NodeTypeCatalog()
         .Register(new BuiltInNodeTypes.ClientType())
-        .Register(new BuiltInNodeTypes.DecoderType())
-        .Register(new BuiltInNodeTypes.EncoderType())
         .Register(new BuiltInNodeTypes.ServerType())
         .Register(new BuiltInNodeTypes.TransformType())
         .Register(new BuiltInNodeTypes.HandlerType())
@@ -384,8 +382,7 @@ public static class GraphCompiler
             // · 目标是编码器 —— 下行链路入口，与解码器所在的上行链路互不相干
             // 这些边都不构成运行时自激，应从环路判定中排除。
             var toNode = graph.Nodes.FirstOrDefault(n => n.Id == e.To);
-            if (string.Equals(e.ToPort, "tx", StringComparison.Ordinal) ||
-                (toNode is not null && toNode.NodeType == "encoder"))
+            if (string.Equals(e.ToPort, "tx", StringComparison.Ordinal))
             {
                 continue;
             }

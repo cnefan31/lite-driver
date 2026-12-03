@@ -35,24 +35,15 @@ def main():
     types = call("/api/nodetypes")
     ids = [t["typeId"] for t in types]
     print(f"节点类型 {len(types)} 种: {ids}")
-    for need in ("client", "decoder", "encoder", "server", "transform", "handler", "sink"):
+    for need in ("client", "server", "transform", "handler", "sink"):
         if need not in ids:
             failures += fail(f"缺少节点类型 {need}")
+    if "decoder" in ids or "encoder" in ids:
+        failures += fail("编解码器是 Session 属性，不应再是独立节点类型")
     if "protocol" in ids:
         failures += fail("协议不应再是独立节点（它是设备自身字段）")
     if "codec" in ids:
-        failures += fail("编解码器应拆分为 decoder / encoder，不应再有合并节点 codec")
-
-    # 解码器只做上行、编码器只做下行
-    dec = next(x for x in types if x["typeId"] == "decoder")
-    enc_t = next(x for x in types if x["typeId"] == "encoder")
-    dports = {p["id"]: p["dataType"] for p in dec["ports"]}
-    eports = {p["id"]: p["dataType"] for p in enc_t["ports"]}
-    if dports.get("in") != "RawFrame" or dports.get("out") != "IMessage":
-        failures += fail(f"解码器端口应为 RawFrame→IMessage，实际 {dports}")
-    if eports.get("in") != "IMessage" or eports.get("out") != "RawFrame":
-        failures += fail(f"编码器端口应为 IMessage→RawFrame，实际 {eports}")
-    print("  解码器 RawFrame→IMessage，编码器 IMessage→RawFrame（上下行分离）")
+        failures += fail("编解码器是 Session 属性，不应有独立 codec 节点")
 
     # 2) 设备节点：tx 发送输入 + out 上报输出；协议与编解码器是自身字段
     for dev in ("client", "server"):
@@ -64,70 +55,47 @@ def main():
             failures += fail(f"{dev} 输入端口应只有 tx，实际 {ins}")
         if "out" not in outs:
             failures += fail(f"{dev} 缺少 out 输出端口")
-        if portTypes.get("tx") != "RawFrame" or portTypes.get("out") != "RawFrame":
-            failures += fail(f"{dev} 收发应为 RawFrame，实际 {portTypes}")
+        if portTypes.get("tx") != "IMessage" or portTypes.get("out") != "IMessage":
+            failures += fail(f"{dev} 收发应为 IMessage（codec 内置于 Session），实际 {portTypes}")
         keys = [f["key"] for f in t["fields"]]
         if "kindId" not in keys:
             failures += fail(f"{dev} 缺少 kindId 自身字段")
-        if "codecId" in keys:
-            failures += fail(f"{dev} 不应再有 codecId 字段（编解码器已独立成节点）")
-    print("  设备节点：tx/out 均为 RawFrame，协议为自身字段，编解码器独立成节点")
+        if "codecId" not in keys:
+            failures += fail(f"{dev} 缺少 codecId 字段（一个 Session 一个 codec）")
+    print("  设备节点：tx/out 均为 IMessage，协议与 codecId 均为自身字段")
 
-    # 3) 类型约束：设备 RawFrame 不能直连处理器 IMessage，必须经编解码器
-    bad = call("/api/connectable", {
-        "fromNodeType": "client", "fromPort": "out",
-        "toNodeType": "handler", "toPort": "in"})
-    if bad["ok"]:
-        failures += fail("客户端直连处理器未被拒绝")
-    else:
-        print(f"  客户端→处理器 被拒: {bad['reason']}")
-
+    # 3) 类型约束：设备输出 IMessage，可直接连处理器；codec 在设备内部。
     good = call("/api/connectable", {
         "fromNodeType": "client", "fromPort": "out",
-        "toNodeType": "decoder", "toPort": "in"})
+        "toNodeType": "handler", "toPort": "in"})
     if not good["ok"]:
-        failures += fail("客户端→编解码器 被误拒")
-    print("  客户端→解码器 允许")
-
-    enc = call("/api/connectable", {
-        "fromNodeType": "encoder", "fromPort": "out",
-        "toNodeType": "client", "toPort": "tx"})
-    if not enc["ok"]:
-        failures += fail("编解码器编码输出→设备tx 被误拒")
-    print("  编码器→设备 tx 允许")
+        failures += fail("客户端 IMessage 输出直连处理器被误拒")
+    else:
+        print("  客户端→处理器 直接允许（codec 内置，无需中间节点）")
 
     # 3) 首次应用：完整链路（客户端→编解码→处理器；服务端 Port=0）
     graph = {
         "revision": 0,
         "nodes": [
             {"id": "srv", "nodeType": "server", "label": "服务端", "x": 40, "y": 340,
-             "settings": {"kindId": "length-prefix",
+             "settings": {"kindId": "length-prefix", "codecId": "text",
                           "host": "127.0.0.1", "port": "0", "maxSessions": "8"}},
             {"id": "cli", "nodeType": "client", "label": "客户端", "x": 40, "y": 90,
-             "settings": {"kindId": "length-prefix",
+             "settings": {"kindId": "length-prefix", "codecId": "text",
                           # 首轮先用占位端口；但把退避压到很小，
                           # 避免连错地址累积退避后拖慢热更新后的重连
                           "endpoints": "127.0.0.1:1",
                           "retryInitialMs": "200", "retryMaxMs": "1000"}},
-            {"id": "k1", "nodeType": "decoder", "label": "解码器1", "x": 300, "y": 90,
-             "settings": {"codecId": "text"}},
-            {"id": "k2", "nodeType": "decoder", "label": "解码器2", "x": 300, "y": 340,
-             "settings": {"codecId": "text"}},
-            {"id": "e1", "nodeType": "encoder", "label": "编码器1", "x": 560, "y": 210,
-             "settings": {"codecId": "text"}},
             {"id": "h", "nodeType": "handler", "label": "处理器", "x": 560, "y": 90,
              "settings": {"handlerId": "log", "mode": "log"}},
             {"id": "sk", "nodeType": "sink", "label": "出口", "x": 560, "y": 340,
              "settings": {"sinkId": "queue", "target": "q1"}},
         ],
         "edges": [
-            {"id": "e1", "from": "cli", "fromPort": "out", "to": "k1", "toPort": "in"},
-            {"id": "e2", "from": "k1", "fromPort": "out", "to": "h", "toPort": "in"},
-            {"id": "e3", "from": "srv", "fromPort": "out", "to": "k2", "toPort": "in"},
-            {"id": "e4", "from": "k2", "fromPort": "out", "to": "sk", "toPort": "in"},
-            # 下行：处理器结果 → 编码器 → 客户端 tx
-            {"id": "e5", "from": "h", "fromPort": "ok", "to": "e1", "toPort": "in"},
-            {"id": "e6", "from": "e1", "fromPort": "out", "to": "cli", "toPort": "tx"},
+            # codec 内置于设备，链路直接连接设备与业务节点
+            {"id": "e1", "from": "cli", "fromPort": "out", "to": "h", "toPort": "in"},
+            {"id": "e2", "from": "srv", "fromPort": "out", "to": "sk", "toPort": "in"},
+            {"id": "e3", "from": "h", "fromPort": "ok", "to": "cli", "toPort": "tx"},
         ],
     }
     r1 = call("/api/apply", graph)
@@ -194,16 +162,13 @@ def main():
             print(f"  诊断失败: {ex}")
         failures += fail(f"服务端未收到会话（等待 120s，端口 {port}）")
 
-    # 6) 运行期新增服务端节点（不重启），必须经编解码器才合法
+    # 6) 运行期新增服务端节点（不重启），自带 codec，直接连出口
     graph["nodes"].append({"id": "srv2", "nodeType": "server", "label": "服务端2",
-                           "settings": {"kindId": "length-prefix",
+                           "settings": {"kindId": "length-prefix", "codecId": "text",
                                         "host": "127.0.0.1", "port": "0", "maxSessions": "4"}})
-    graph["nodes"].append({"id": "k3", "nodeType": "decoder", "label": "解码器3", "x": 300, "y": 500,
-                           "settings": {"codecId": "text"}})
     # 同一输入端口只接一条：先把 sk.in 上原有的连线移除
     graph["edges"] = [e for e in graph["edges"] if not (e["to"] == "sk" and e["toPort"] == "in")]
-    graph["edges"].append({"id": "e5", "from": "srv2", "fromPort": "out", "to": "k3", "toPort": "in"})
-    graph["edges"].append({"id": "e6", "from": "k3", "fromPort": "out", "to": "sk", "toPort": "in"})
+    graph["edges"].append({"id": "e5", "from": "srv2", "fromPort": "out", "to": "sk", "toPort": "in"})
     r3 = call("/api/apply", graph)
     if not r3["ok"]:
         failures += fail(f"新增节点失败: {r3['issues']}")
@@ -219,11 +184,11 @@ def main():
         failures += fail(f"原服务端端口漂移，期望仍含 {port}，实际 {[n['port'] for n in listening]}")
 
     # 7) 删除第二个服务端
-    graph["nodes"] = [n for n in graph["nodes"] if n["id"] not in ("srv2", "k3")]
-    graph["edges"] = [e for e in graph["edges"] if e["from"] not in ("srv2", "k3") and e["to"] not in ("srv2", "k3")]
-    # 恢复出口的连线，否则 sk.in 变成悬空必连端口
+    graph["nodes"] = [n for n in graph["nodes"] if n["id"] != "srv2"]
+    graph["edges"] = [e for e in graph["edges"] if e["from"] != "srv2" and e["to"] != "srv2"]
+    # 恢复出口的连线，否则 sk.in 变成悬空必连端口（codec 内置，srv 直接连 sk）
     if not any(e["to"] == "sk" and e["toPort"] == "in" for e in graph["edges"]):
-        graph["edges"].append({"id": "e7", "from": "k2", "fromPort": "out", "to": "sk", "toPort": "in"})
+        graph["edges"].append({"id": "e7", "from": "srv", "fromPort": "out", "to": "sk", "toPort": "in"})
     r4 = call("/api/apply", graph)
     time.sleep(2)
     st3 = call("/api/state")

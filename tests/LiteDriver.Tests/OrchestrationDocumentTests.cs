@@ -1,3 +1,4 @@
+using LiteDriver.Protocol;
 using System.Text.Json;
 using LiteDriver.Configuration;
 using LiteDriver.Orchestration;
@@ -11,7 +12,10 @@ namespace LiteDriver.Tests;
 /// </summary>
 public sealed class OrchestrationDocumentTests
 {
-    /// <summary>一张能通过编译的最小图：服务端 → 解码器 → 出口。</summary>
+    /// <summary>
+    /// 一张能通过编译的最小图：服务端节点自带 codecId（Session 内置编解码器），
+    /// out 输出 IMessage 直连 sink.in。
+    /// </summary>
     private static OrchestrationGraph ValidGraph() => new()
     {
         Nodes =
@@ -22,15 +26,11 @@ public sealed class OrchestrationDocumentTests
                 Settings = new Dictionary<string, string>(StringComparer.Ordinal)
                 {
                     ["kindId"] = "length-prefix",
+                    ["codecId"] = "text",
                     ["host"] = "127.0.0.1",
                     ["port"] = "0",
                     ["maxSessions"] = "4"
                 }
-            },
-            new GraphNode
-            {
-                Id = "dec", NodeType = "decoder", Label = "解码", X = 400, Y = 60,
-                Settings = new Dictionary<string, string>(StringComparer.Ordinal) { ["codecId"] = "text" }
             },
             new GraphNode
             {
@@ -40,8 +40,7 @@ public sealed class OrchestrationDocumentTests
         ],
         Edges =
         [
-            new GraphEdge { Id = "e1", From = "srv", FromPort = "out", To = "dec", ToPort = "in" },
-            new GraphEdge { Id = "e2", From = "dec", FromPort = "out", To = "snk", ToPort = "in" }
+            new GraphEdge { Id = "e1", From = "srv", FromPort = "out", To = "snk", ToPort = "in" }
         ]
     };
 
@@ -66,6 +65,21 @@ public sealed class OrchestrationDocumentTests
         public bool HasSink(string sinkId) => sinkId == "queue";
     }
 
+    private sealed class TextCodec : IPayloadCodec
+    {
+        public string CodecId => "text";
+
+        public PayloadMessage Decode(ReadOnlySpan<byte> payload) =>
+            PayloadMessage.From(System.Text.Encoding.UTF8.GetString(payload), CodecId);
+
+        public void Encode(PayloadMessage message, System.Buffers.IBufferWriter<byte> writer)
+        {
+            var bytes = System.Text.Encoding.UTF8.GetBytes(message.As<string>());
+            bytes.CopyTo(writer.GetSpan(bytes.Length));
+            writer.Advance(bytes.Length);
+        }
+    }
+
     [Fact]
     public void Should_CaptureGraphAndSessionsWhenCompiles()
     {
@@ -73,15 +87,50 @@ public sealed class OrchestrationDocumentTests
 
         Assert.Equal(OrchestrationDocument.CurrentFormatVersion, document.FormatVersion);
         Assert.Equal("demo", document.Name);
-        Assert.Equal(3, document.Graph.Nodes.Count);
-        Assert.Equal(2, document.Graph.Edges.Count);
+        Assert.Equal(2, document.Graph.Nodes.Count);
+        Assert.Single(document.Graph.Edges);
 
         // 图与运行配置都要在：前者用于继续编辑，后者用于直接启动。
         Assert.True(document.IsRunnable);
         Assert.NotNull(document.Sessions);
         Assert.Single(document.Sessions!);
         Assert.Equal("srv", document.Sessions![0].SessionId);
+
+        // 新模型：一个 Session 只有一个 codec，来自设备节点自身的 codecId，
+        // 同时负责上行解码与下行编码，不再需要独立的解码器/编码器节点。
+        Assert.Equal("text", document.Sessions![0].CodecId);
         Assert.Equal(ChannelDirection.Server, document.Sessions[0].Channels[0].Direction);
+    }
+
+    [Fact]
+    public void Should_CaptureDeviceCodecIdInCompiledSession()
+    {
+        // 旧模型用「编解码器节点必连」保证链路有 codec；新模型 codec 属于 Session，
+        // 来源是设备节点自身 codecId，图里没有独立 codec 节点也必须落到编译产物。
+        var graph = ValidGraph();
+        var result = Compile(graph);
+
+        Assert.True(result.Ok, string.Join("; ", result.Issues.Select(i => i.Message)));
+        Assert.Single(result.Sessions!);
+        Assert.Equal("text", result.Sessions![0].CodecId);
+        Assert.DoesNotContain(graph.Nodes, n => n.NodeType is "decoder" or "encoder");
+    }
+
+    [Fact]
+    public void Should_ReadSessionCodecIdFromDeviceNode()
+    {
+        // 旧模型用「编解码器节点必连」保证链路有 codec；新模型 codec 属于 Session，
+        // 来源是设备节点自身 codecId。缺字段时编译产物里也没有 codec，
+        // 这正是「codec 归属设备节点」的可观测语义。
+        var graph = ValidGraph();
+        graph.Nodes.Single(n => n.Id == "srv").Settings.Remove("codecId");
+
+        var result = Compile(graph);
+
+        Assert.True(result.Ok, string.Join("; ", result.Issues.Select(i => i.Message)));
+        Assert.Single(result.Sessions!);
+        Assert.Null(result.Sessions![0].CodecId);
+        Assert.DoesNotContain(graph.Nodes, n => n.NodeType is "decoder" or "encoder");
     }
 
     [Fact]
@@ -122,6 +171,9 @@ public sealed class OrchestrationDocumentTests
         Assert.Equal(40, srv.X);
         Assert.Equal(60, srv.Y);
         Assert.Equal("服务端", srv.Label);
+        // codecId 随图往返，而不是随一个独立节点往返。
+        Assert.Equal("text", srv.Get("codecId"));
+        Assert.DoesNotContain(parsed.Graph.Nodes, n => n.NodeType is "decoder" or "encoder");
     }
 
     [Fact]
@@ -140,7 +192,10 @@ public sealed class OrchestrationDocumentTests
             var reloaded = await OrchestrationDocument.LoadAsync(path);
             Assert.Equal("落盘", reloaded.Name);
             Assert.True(reloaded.IsRunnable);
-            Assert.Equal(3, reloaded.Graph.Nodes.Count);
+            Assert.Equal(2, reloaded.Graph.Nodes.Count);
+            Assert.Single(reloaded.Graph.Edges);
+            Assert.Single(reloaded.Sessions!);
+            Assert.Equal("text", reloaded.Sessions![0].CodecId);
         }
         finally
         {
@@ -179,11 +234,13 @@ public sealed class OrchestrationDocumentTests
         // 关键能力：编排导出的运行配置可以脱离编排服务，直接用 SessionSet 启动。
         var document = OrchestrationDocument.FromGraph(ValidGraph(), "离线", Compile);
         Assert.True(document.IsRunnable);
+        Assert.Equal("text", document.Sessions![0].CodecId);
 
         var fileConfig = new SessionFileConfig { Sessions = document.Sessions! };
         var json = JsonSerializer.Serialize(fileConfig, SessionJsonContext.Default.SessionFileConfig);
 
         var catalog = new SessionCatalog().UseBuiltInKinds();
+        catalog.RegisterCodec("text", static _ => new TextCodec());
         var (set, report) = await catalog.StartFromJsonAsync(json);
 
         await using (set)
@@ -204,7 +261,7 @@ public sealed class OrchestrationDocumentTests
         var bare = """
         {
           "nodes": [ { "id": "s", "nodeType": "server", "label": "s",
-                        "settings": { "kindId": "length-prefix", "host": "127.0.0.1", "port": "0" } } ],
+                         "settings": { "kindId": "length-prefix", "codecId": "text", "host": "127.0.0.1", "port": "0" } } ],
           "edges": []
         }
         """;
@@ -223,9 +280,11 @@ public sealed class OrchestrationDocumentTests
         var original = OrchestrationDocument.FromGraph(ValidGraph(), "doc", Compile);
         var parsed = OrchestrationDocument.ParseLenient(original.ToJson());
 
-        Assert.Equal(3, parsed.Graph.Nodes.Count);
+        Assert.Equal(2, parsed.Graph.Nodes.Count);
+        Assert.Single(parsed.Graph.Edges);
         Assert.True(parsed.IsRunnable);
         Assert.Equal("doc", parsed.Name);
+        Assert.Equal("text", parsed.Sessions![0].CodecId);
     }
 
     [Fact]

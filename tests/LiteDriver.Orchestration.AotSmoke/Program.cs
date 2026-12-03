@@ -31,15 +31,17 @@ public static partial class Program
         {
             Nodes =
             [
-                Node("c", "client", ("kindId", "length-prefix"), ("endpoints", "127.0.0.1:1")),
-                Node("s", "server", ("kindId", "length-prefix"), ("host", "127.0.0.1"), ("port", "0")),
-                Node("k", "decoder", ("codecId", "text")),
+                // 一个 Session 只有一个 codec：编解码器是设备节点自身属性。
+                Node("c", "client", ("kindId", "length-prefix"), ("codecId", "text"),
+                    ("endpoints", "127.0.0.1:1")),
+                Node("s", "server", ("kindId", "length-prefix"), ("codecId", "text"),
+                    ("host", "127.0.0.1"), ("port", "0")),
                 Node("h", "handler", ("handlerId", "log"))
             ],
             Edges =
             [
-                new GraphEdge { Id = "e1", From = "c", FromPort = "out", To = "k", ToPort = "in" },
-                new GraphEdge { Id = "e2", From = "k", FromPort = "out", To = "h", ToPort = "in" }
+                // 设备输出 IMessage，直接连处理器，不再经过独立解码器节点。
+                new GraphEdge { Id = "e1", From = "c", FromPort = "out", To = "h", ToPort = "in" }
             ]
         };
 
