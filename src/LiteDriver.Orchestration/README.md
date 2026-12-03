@@ -4,6 +4,13 @@ LiteDriver 的可视化**功能编排**库。用浏览器拖拽组件、连线�
 
 基于 [NanoServer](https://www.nuget.org/packages/NanoServer) 承载页面与 REST API，依赖 `LiteDriver` 与 `LiteDriver.Hosting`。
 
+> **当前形态：多 Session 会话编排编辑器**（`LiteDriver.Orchestration.Editor`）。
+> 画布上每个「设备 Session」卡片对应一个独立 Session，可放多个；双击卡片在弹窗里
+> 编辑协议/帧解析器及参数、编解码器、多条通道（Client/Server 自由组合）、心跳与资源上限。
+> 画布还可放 Transformer / Placeholder / Sink 等辅助卡片并用连线表达数据流向。
+> 配置以 `EditorDocument` 保存到启动时加载的文件，支持导出整份编排或纯部署配置。
+> 下文关于「图 / 节点编译」的章节描述的是旧编排引擎，仍保留在库中，样例已不再使用。
+
 ## 它解决什么
 
 原先改一个端点或加一个监听，要改配置文件再重启进程。现在可以在页面上直接编排，点「保存并应用」即热生效——连接层的增删改由每个设备节点各自 `Session` 的启动校验保证，失败自动保留上一次成功的配置。

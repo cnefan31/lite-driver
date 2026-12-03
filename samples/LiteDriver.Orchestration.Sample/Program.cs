@@ -1,6 +1,6 @@
 using System.Text.Json;
 using LiteDriver.Orchestration;
-using LiteDriver.Orchestration.Server;
+using LiteDriver.Orchestration.Editor;
 using LiteDriver.Protocol;
 
 namespace LiteDriver.Orchestration.Sample;
@@ -22,81 +22,24 @@ public static class Program
             }
         }
 
-        var protocols = BuildProtocols();
-
-        // 注册编解码器/变换器/处理器/出口，供编排页面上的对应节点选择。
-        await using var engine = new OrchestrationEngine(
-            protocols,
-            codecs: BuildCodecs(),
-            // 这三类组件带可执行委托，运行时会被真正调用：
-            // 变换改写内容、处理器决定走哪个输出、出口把消息落地。
-            transforms:
-            [
-                new ComponentRegistration(
-                    "scale", "数值换算", "把文本里的数字乘以系数（参数列填倍数）",
-                    Transform: static ctx =>
-                    {
-                        ctx.Text = NumberScale.Apply(ctx.Text, ctx.Parameter);
-                        return ValueTask.CompletedTask;
-                    }),
-                new ComponentRegistration(
-                    "upper", "转大写", "把文本整体转成大写",
-                    Transform: static ctx =>
-                    {
-                        ctx.Text = ctx.Text.ToUpperInvariant();
-                        return ValueTask.CompletedTask;
-                    })
-            ],
-            handlers:
-            [
-                new ComponentRegistration(
-                    "log", "记录并放行", "记一条日志后按成功输出",
-                    Handler: static ctx =>
-                    {
-                        Console.WriteLine($"[handler] {ctx.ChannelId}/{ctx.NodeId}: {ctx.Text}");
-                        return ValueTask.FromResult(FlowResult.Ok());
-                    }),
-                new ComponentRegistration(
-                    "echo", "回显加前缀", "在内容前加 [echo] 后按成功输出",
-                    Handler: static ctx =>
-                        ValueTask.FromResult(FlowResult.Ok("[echo] " + ctx.Text))),
-                new ComponentRegistration(
-                    "reject", "标记失败", "演示失败分支：结论为失败，消息沿 fail 输出",
-                    Handler: static ctx =>
-                        ValueTask.FromResult(FlowResult.Fail("rejected: " + ctx.Text)))
-            ],
-            sinks:
-            [
-                new ComponentRegistration(
-                    "queue", "内存队列", "把消息放进内存队列（进程内可见，样例不额外开查看端点）",
-                    Sink: static ctx =>
-                    {
-                        MessageQueue.Enqueue(ctx.Text);
-                        Console.WriteLine($"[sink:queue] {ctx.Text}");
-                        return ValueTask.CompletedTask;
-                    }),
-                new ComponentRegistration(
-                    "console", "控制台", "打印到标准输出",
-                    Sink: static ctx =>
-                    {
-                        Console.WriteLine($"[sink] {ctx.Text}");
-                        return ValueTask.CompletedTask;
-                    })
-            ]);
-
-        await using var server = new OrchestrationServer(
-            engine,
-            new OrchestrationServerOptions
+        // 一个进程管理多个相互独立的 Session，每个 Session 内含多条通道。
+        await using var server = new SessionEditorServer(
+            new SessionEditorOptions
             {
                 Host = "127.0.0.1",
                 Port = port,
-                Title = "LiteDriver 功能编排"
-            });
+                Title = "LiteDriver 会话编排",
+                ConfigPath = GetArg(args, "--config") ?? DefaultConfigPath()
+            },
+            BuildProtocols(),
+            BuildCodecs());
 
         server.Start();
 
-        Console.WriteLine($"编排控制台已启动： http://127.0.0.1:{server.Port}/");
-        Console.WriteLine("在页面上拖拽组件、连线、保存并应用；后端无需重启。");
+        Console.WriteLine($"会话编排已启动： http://127.0.0.1:{server.Port}/");
+        Console.WriteLine(server.ConfigPath is null
+            ? "未关联配置文件；可从页面导入或导出。"
+            : $"已加载配置文件：{server.ConfigPath}（页面点「保存到文件」写回此处）");
         Console.WriteLine("按 Ctrl+C 退出。");
 
         var stop = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -105,44 +48,6 @@ public static class Program
             e.Cancel = true;
             stop.TrySetResult(true);
         };
-
-        // 初始化配置一律来自文件，不在代码里硬编码节点。
-        // 默认读内置配置；--graph 可指向外部文件覆盖。两者走同一套加载与校验。
-        var configFile = GetArg(args, "--graph") ?? DefaultConfigPath();
-        if (!File.Exists(configFile))
-        {
-            Console.Error.WriteLine($"配置文件不存在：{configFile}");
-            return 2;
-        }
-
-        OrchestrationDocument document;
-        try
-        {
-            document = await OrchestrationDocument.LoadAsync(configFile).ConfigureAwait(false);
-        }
-        catch (JsonException ex)
-        {
-            Console.Error.WriteLine($"配置文件解析失败：{ex.Message}");
-            return 2;
-        }
-
-        if (document.Graph.Nodes.Count == 0)
-        {
-            Console.Error.WriteLine(
-                $"配置文件 {configFile} 不含任何节点，拒绝启动；请检查是否为正确的编排配置。");
-            return 2;
-        }
-
-        var applyReport = await engine.ImportDocumentAsync(document).ConfigureAwait(false);
-        if (!applyReport.Ok)
-        {
-            Console.Error.WriteLine(
-                $"应用初始配置失败：{string.Join("；", applyReport.Issues.Select(i => i.Message))}");
-            return 2;
-        }
-
-        Console.WriteLine(
-            $"已从 {configFile} 应用初始配置：{document.Graph.Nodes.Count} 节点，rev={applyReport.Revision}");
 
         await stop.Task.ConfigureAwait(false);
         await server.StopAsync().ConfigureAwait(false);

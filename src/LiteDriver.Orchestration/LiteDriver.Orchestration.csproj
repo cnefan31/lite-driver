@@ -36,6 +36,7 @@
 
   <ItemGroup>
     <EmbeddedResource Include="wwwroot/index.html" />
+    <EmbeddedResource Include="wwwroot/editor.html" />
   </ItemGroup>
 
   <ItemGroup>

@@ -1,0 +1,498 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>__TITLE__</title>
+<style>
+:root{--bg:#0b0e14;--panel:#141925;--panel2:#1b2230;--line:#2b3446;--text:#e7ecf5;--muted:#8b97ab;--ok:#34d399;--warn:#fbbf24;--bad:#f87171;--accent:#4c8dff}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;overflow:hidden}
+button{font:inherit;cursor:pointer}
+header{display:flex;align-items:center;gap:10px;padding:10px 16px;background:var(--panel);border-bottom:1px solid var(--line);flex-wrap:wrap;height:56px}
+header h1{font-size:15px;margin:0;font-weight:600}
+.badge{background:var(--panel2);border:1px solid var(--line);border-radius:999px;padding:2px 10px;color:var(--muted);font-size:12px}
+.spacer{flex:1}
+.btn{background:var(--panel2);border:1px solid var(--line);color:var(--text);border-radius:8px;padding:6px 12px}
+.btn:hover{border-color:var(--accent)}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+.btn:disabled{opacity:.4;cursor:not-allowed}
+.workspace{display:flex;height:calc(100vh - 56px)}
+.side{width:190px;background:var(--panel);border-right:1px solid var(--line);padding:14px;overflow:auto;flex-shrink:0}
+.side h4{font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.6px;margin:0 0 10px}
+.palette-item{background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:9px 10px;margin-bottom:8px;cursor:grab}
+.palette-item:hover{border-color:var(--accent)}
+.palette-item .t{font-weight:600;font-size:13px}
+.palette-item .d{color:var(--muted);font-size:11px;margin-top:2px}
+.stage{position:relative;flex:1;overflow:hidden;cursor:grab;
+  background:radial-gradient(circle at 1px 1px,rgba(255,255,255,.05) 1px,transparent 0) 0 0/20px 20px,var(--bg)}
+.world{position:absolute;left:0;top:0;width:12000px;height:12000px;transform-origin:0 0;overflow:visible}
+#wires{position:absolute;left:0;top:0;width:12000px;height:12000px;pointer-events:none}
+#hitwires{position:absolute;left:0;top:0;width:12000px;height:12000px;pointer-events:none}
+#hitwires path[data-link]{pointer-events:stroke;stroke:transparent;stroke-width:14;fill:none}
+.card{position:absolute;width:230px;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px;cursor:move;user-select:none}
+.card.session{border-left:3px solid var(--accent)}
+.card.transformer{border-left:3px solid var(--warn)}
+.card.placeholder{border-left:3px dashed var(--muted)}
+.card.sink{border-left:3px solid var(--ok)}
+.card.sel{border-color:#fff;box-shadow:0 0 0 2px rgba(255,255,255,.18)}
+.card .ct{font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.5px}
+.card h3{margin:2px 0 8px;font-size:14px;word-break:break-all}
+.card .kv{display:flex;justify-content:space-between;font-size:12px;padding:2px 0}
+.card .kv span:first-child{color:var(--muted)}
+.port{position:absolute;width:12px;height:12px;border-radius:50%;background:var(--panel2);border:2px solid var(--muted);cursor:crosshair;z-index:3}
+.port.in{left:-7px;top:50%;transform:translateY(-50%)}
+.port.out{right:-7px;top:50%;transform:translateY(-50%)}
+.port:hover{border-color:var(--ok);background:var(--ok)}
+.port.linked{border-color:var(--accent);background:var(--accent)}
+.msg{position:absolute;left:14px;bottom:12px;color:var(--muted);font-size:12px;background:rgba(0,0,0,.45);padding:4px 10px;border-radius:6px}
+.msg.ok{color:var(--ok)}.msg.bad{color:var(--bad)}
+.zoom{position:absolute;right:14px;bottom:12px;display:flex;gap:6px;align-items:center}
+/* overlay / dialog */
+.overlay{position:fixed;inset:0;background:rgba(0,0,0,.7);display:none;align-items:flex-start;justify-content:center;z-index:60;overflow:auto;padding:40px 16px}
+.overlay.open{display:flex}
+.dialog{background:var(--panel);border:1px solid var(--line);border-radius:14px;width:min(780px,100%);box-shadow:0 24px 80px rgba(0,0,0,.6)}
+.dialog .dh{display:flex;align-items:center;padding:14px 20px;border-bottom:1px solid var(--line)}
+.dialog .dh h2{margin:0;font-size:16px;flex:1}
+.dialog .db{padding:20px;max-height:72vh;overflow:auto}
+.dialog .df{padding:12px 20px;border-top:1px solid var(--line);display:flex;justify-content:flex-end;gap:10px}
+.section{margin-bottom:18px}
+.section>h4{margin:0 0 10px;font-size:12px;color:var(--accent);text-transform:uppercase;letter-spacing:.6px}
+.field{margin-bottom:10px}
+.field label{display:block;color:var(--muted);font-size:12px;margin-bottom:4px}
+.field input,.field select,.field textarea{width:100%;background:#0e1320;border:1px solid var(--line);color:var(--text);border-radius:7px;padding:7px 9px;font:inherit}
+.field .hint{color:var(--muted);font-size:11px;margin-top:3px}
+.row{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.row3{display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px}
+.chrow{border:1px solid var(--line);border-radius:9px;padding:10px;margin-bottom:8px;background:var(--panel2)}
+.chrow .chtop{display:flex;gap:6px;align-items:center;margin-bottom:8px}
+.chrow .chtop input{flex:1}
+.chrow .del{background:transparent;border:1px solid var(--line);color:var(--bad);border-radius:6px;padding:3px 8px}
+.toast{position:fixed;top:14px;left:50%;transform:translateX(-50%);background:var(--panel2);border:1px solid var(--line);padding:9px 16px;border-radius:9px;z-index:99;display:none}
+.toast.show{display:block}.toast.ok{border-color:var(--ok);color:var(--ok)}.toast.bad{border-color:var(--bad);color:var(--bad)}
+.linkhint{position:absolute;top:12px;left:50%;transform:translateX(-50%);background:var(--panel2);border:1px solid var(--accent);padding:5px 12px;border-radius:8px;display:none;font-size:12px}
+</style>
+</head>
+<body>
+<header>
+  <h1>__TITLE__</h1>
+  <span class="badge" id="fileBadge">未关联文件</span>
+  <span class="spacer"></span>
+  <button class="btn" id="btnImport">导入配置</button>
+  <button class="btn" id="btnExport">导出编排</button>
+  <button class="btn" id="btnExportDeploy">导出部署配置</button>
+  <button class="btn primary" id="btnSave">保存到文件</button>
+  <input type="file" id="fileImport" accept=".json,application/json" style="display:none">
+</header>
+<div class="workspace">
+  <aside class="side">
+    <h4>卡片（拖到画布）</h4>
+    <div class="palette-item" draggable="true" data-type="session"><div class="t">设备 Session</div><div class="d">一台设备，内置协议/codec/多通道</div></div>
+    <div class="palette-item" draggable="true" data-type="transformer"><div class="t">Transformer</div><div class="d">自定义变换，按连线传递</div></div>
+    <div class="palette-item" draggable="true" data-type="sink"><div class="t">出口 Sink</div><div class="d">链路终点</div></div>
+    <div class="palette-item" draggable="true" data-type="placeholder"><div class="t">占位 Placeholder</div><div class="d">布局与端口代理</div></div>
+    <h4 style="margin-top:18px">操作</h4>
+    <button class="btn" id="btnFit" style="width:100%;margin-bottom:6px">适应视图</button>
+    <button class="btn" id="btnUndo" style="width:100%;margin-bottom:6px">撤销</button>
+    <button class="btn" id="btnRedo" style="width:100%">重做</button>
+  </aside>
+  <div class="stage" id="stage">
+    <div class="world" id="world">
+      <svg id="wires"></svg>
+      <svg id="hitwires"></svg>
+      <div id="cards"></div>
+    </div>
+    <div class="linkhint" id="linkHint">拖到目标卡片的左侧输入端口松手 · Esc 取消</div>
+    <div class="msg" id="msg">就绪</div>
+    <div class="zoom"><button class="btn" id="zoomOut">−</button><span id="zoomLabel">100%</span><button class="btn" id="zoomIn">+</button></div>
+  </div>
+</div>
+
+<div class="overlay" id="overlay">
+  <div class="dialog">
+    <div class="dh"><h2 id="dlgTitle">编辑</h2></div>
+    <div class="db" id="dlgBody"></div>
+    <div class="df">
+      <button class="btn" id="btnDelete" style="margin-right:auto;color:var(--bad)">删除卡片</button>
+      <button class="btn" id="btnCancel">取消</button>
+      <button class="btn primary" id="btnOk">保存</button>
+    </div>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+/* ===== 唯一事实来源：EditorDocument ===== */
+let doc = { formatVersion:1, name:null, sessions:[], canvas:{ cards:[], links:[] } };
+let protocols = [], codecs = [], filePath = null;
+let view = { x:0, y:0, zoom:1 };
+let editing = null, editingCardId = null, isNew = false;
+let drag = null, panning = null, linking = null;
+const NODE_W = 230, NODE_H = 130;
+const $ = id => document.getElementById(id);
+const esc = s => String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+function setMsg(t,k){ const e=$('msg'); e.textContent=t; e.className='msg'+(k?' '+k:''); }
+function toast(t,k){ const e=$('toast'); e.textContent=t; e.className='toast show '+(k||''); setTimeout(()=>e.className='toast',2400); }
+async function api(path,body){
+  const opt=body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)};
+  const r=await fetch(path,opt); const d=await r.json();
+  if(!d.ok) throw new Error(d.error||'请求失败');
+  return d;
+}
+function uid(p){ return p+'-'+Math.random().toString(36).slice(2,8); }
+function screenToWorld(cx,cy){ const r=$('stage').getBoundingClientRect(); return {x:(cx-r.left-view.x)/view.zoom, y:(cy-r.top-view.y)/view.zoom}; }
+function applyView(){ $('world').style.transform=`translate(${view.x}px,${view.y}px) scale(${view.zoom})`; $('zoomLabel').textContent=Math.round(view.zoom*100)+'%'; }
+
+/* ===== 撤销/重做 ===== */
+const hist={past:[],future:[]};
+function snapshot(){ hist.past.push(JSON.stringify(doc.canvas)); if(hist.past.length>80)hist.past.shift(); hist.future.length=0; syncHist(); }
+function restore(s){ doc.canvas=JSON.parse(s); render(); drawWires(); }
+function undo(){ if(!hist.past.length)return; hist.future.push(JSON.stringify(doc.canvas)); restore(hist.past.pop()); syncHist(); setMsg('已撤销'); }
+function redo(){ if(!hist.future.length)return; hist.past.push(JSON.stringify(doc.canvas)); restore(hist.future.pop()); syncHist(); setMsg('已重做'); }
+function syncHist(){ $('btnUndo').disabled=!hist.past.length; $('btnRedo').disabled=!hist.future.length; }
+
+/* ===== Session 默认结构 ===== */
+function newSession(){
+  return { sessionId:uid('sess'), kindId:protocols[0]?.kindId||'', codecId:codecs[0]?.codecId||null,
+    kindSettings:null,codecSettings:null,defaultWriteChannelId:null,
+    handshake:{timeoutMs:3000},heartbeat:{enabled:false,intervalMs:5000,misses:3,silentMs:20000,responseTimeoutMs:2000},
+    limits:{maxFrameSize:65536,readBufferSize:8192,maxWriteQueue:256,maxConnectionsPerChannel:64,stopTimeoutMs:3000,frameCacheTimeoutMs:5000,maxMessageQueue:256},
+    channels:[newChannel()] };
+}
+function newChannel(){ return {channelId:uid('ch').slice(0,8),direction:'Client',
+  endpoints:[{host:'127.0.0.1',port:502,settleMs:0}],retry:{initialMs:500,maxMs:30000,jitter:0.2,connectTimeoutMs:3000},
+  host:'0.0.0.0',port:0,backlog:16,acceptMode:'Replace',maxConnections:64}; }
+
+/* ===== 渲染卡片 ===== */
+function findSession(id){ return doc.sessions.find(s=>s.sessionId===id); }
+function render(){
+  const box=$('cards');
+  box.innerHTML=doc.canvas.cards.map(c=>{
+    const s=c.cardType==='session'?findSession(c.id):null;
+    let body='';
+    if(s){
+      const chips=(s.channels||[]).map(ch=>`<div class="kv"><span>${esc(ch.channelId)}</span><span>${ch.direction==='Server'?'服务端':'客户端'}</span></div>`).join('');
+      body=`<div class="kv"><span>协议</span><span>${esc(s.kindId||'—')}</span></div>
+            <div class="kv"><span>codec</span><span>${esc(s.codecId||'—')}</span></div>
+            <div class="kv"><span>通道</span><span>${(s.channels||[]).length}</span></div>${chips}`;
+    } else {
+      body=`<div class="kv"><span>参数</span><span>${esc(c.settings?.expression||c.settings?.name||'—')}</span></div>`;
+    }
+    const hasIn=c.cardType!=='session'||true, hasOut=c.cardType!=='sink';
+    return `<div class="card ${esc(c.cardType)}${editingCardId===c.id?' sel':''}" data-id="${esc(c.id)}"
+        style="left:${c.x}px;top:${c.y}px;${c.color?'border-left-color:'+esc(c.color):''}">
+      <div class="ct">${esc(c.cardType)}</div><h3>${esc(c.label||c.id)}</h3>${body}
+      ${hasIn?`<div class="port in" data-port="in" title="输入端口"></div>`:''}
+      ${hasOut?`<div class="port out" data-port="out" title="输出端口（按住拖线）"></div>`:''}
+    </div>`;
+  }).join('');
+  bindCards();
+  drawWires();
+}
+function bindCards(){
+  $('cards').querySelectorAll('.card').forEach(el=>{
+    el.addEventListener('pointerdown',ev=>{
+      if(ev.target.classList.contains('port'))return;
+      const c=doc.canvas.cards.find(x=>x.id===el.dataset.id);
+      editingCardId=c.id;
+      drag={id:c.id,sx:ev.clientX,sy:ev.clientY,ox:c.x,oy:c.y,moved:false};
+      el.setPointerCapture(ev.pointerId);
+      el.classList.add('sel');
+    });
+    el.addEventListener('dblclick',()=>openDialog(el.dataset.id));
+  });
+  $('cards').querySelectorAll('.port.out').forEach(p=>p.addEventListener('pointerdown',ev=>{
+    ev.stopPropagation(); ev.preventDefault();
+    snapshot();
+    const card=p.closest('.card');
+    linking={from:card.dataset.id,fromPort:p.dataset.port};
+    $('linkHint').style.display='block';
+  }));
+}
+
+/* ===== 画布交互：拖动 / 平移 / 连线 ===== */
+const stage=$('stage');
+stage.addEventListener('pointermove',ev=>{
+  if(linking){ /* 预览线在 drawWires 里跟随 */ const w=screenToWorld(ev.clientX,ev.clientY); linking.x=w.x; linking.y=w.y; drawWires(); return; }
+  if(drag){
+    const dx=(ev.clientX-drag.sx)/view.zoom, dy=(ev.clientY-drag.sy)/view.zoom;
+    if(!drag.moved && Math.hypot(dx,dy)>2){ drag.moved=true; snapshot(); }
+    const c=doc.canvas.cards.find(x=>x.id===drag.id);
+    c.x=drag.ox+dx; c.y=drag.oy+dy;
+    const el=$('cards').querySelector(`.card[data-id="${CSS.escape(drag.id)}"]`);
+    if(el){ el.style.left=c.x+'px'; el.style.top=c.y+'px'; }
+    drawWires(); return;
+  }
+  if(panning){
+    const dx=ev.clientX-panning.sx, dy=ev.clientY-panning.sy;
+    view.x=panning.vx+dx; view.y=panning.vy+dy; applyView();
+  }
+});
+stage.addEventListener('pointerdown',ev=>{
+  if(ev.target===stage||ev.target===$('world')||ev.target.id==='cards'||ev.target.id==='wires'||ev.target.id==='hitwires'){
+    panning={sx:ev.clientX,sy:ev.clientY,vx:view.x,vy:view.y};
+    stage.style.cursor='grabbing';
+  }
+});
+window.addEventListener('pointerup',ev=>{
+  if(linking){
+    const el=document.elementFromPoint(ev.clientX,ev.clientY);
+    const p=el?.closest?.('.port.in');
+    if(p){
+      const to=p.closest('.card').dataset.id;
+      const from=linking.from;
+      if(to!==from){
+        doc.canvas.links.push({id:uid('link'),from,fromPort:'out',to,toPort:'in'});
+        setMsg('已连接 '+from+' → '+to,'ok');
+      }
+    }
+    linking=null; $('linkHint').style.display='none'; drawWires();
+  }
+  if(drag){ drag=null; render(); }
+  if(panning){ panning=null; stage.style.cursor='grab'; }
+});
+window.addEventListener('keydown',e=>{
+  if(e.key==='Escape'&&linking){ linking=null; $('linkHint').style.display='none'; drawWires(); }
+  if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='z'){ e.preventDefault(); undo(); }
+  if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='y'){ e.preventDefault(); redo(); }
+  if(e.key==='Delete'&&editingCardId&&document.activeElement?.tagName!=='INPUT'){
+    snapshot(); removeCard(editingCardId);
+  }
+});
+stage.addEventListener('wheel',ev=>{
+  ev.preventDefault();
+  const f=ev.deltaY<0?1.1:0.9, next=Math.min(2.5,Math.max(0.25,view.zoom*f));
+  const r=stage.getBoundingClientRect(), px=ev.clientX-r.left, py=ev.clientY-r.top;
+  view.x=px-(px-view.x)*(next/view.zoom); view.y=py-(py-view.y)*(next/view.zoom);
+  view.zoom=next; applyView();
+},{passive:false});
+
+/* ===== 连线绘制（贝塞尔） ===== */
+function portPos(cardId,which){
+  const c=doc.canvas.cards.find(x=>x.id===cardId); if(!c)return null;
+  return {x:c.x+(which==='out'?NODE_W:0),y:c.y+NODE_H/2};
+}
+function drawWires(){
+  const w=$('wires'), h=$('hitwires');
+  let paths='',hits='';
+  for(const l of doc.canvas.links){
+    const a=portPos(l.from,'out'), b=portPos(l.to,'in'); if(!a||!b)continue;
+    const dx=Math.max(60,Math.abs(b.x-a.x)/2);
+    const d=`M ${a.x} ${a.y} C ${a.x+dx} ${a.y}, ${b.x-dx} ${b.y}, ${b.x} ${b.y}`;
+    paths+=`<path d="${d}" stroke="#4c8dff" stroke-width="2" fill="none" opacity="0.85"/>`;
+    hits+=`<path d="${d}" data-link="${esc(l.id)}" />`;
+  }
+  if(linking){
+    const a=portPos(linking.from,'out');
+    if(a){ const bx=linking.x??a.x+80, by=linking.y??a.y;
+      paths+=`<path d="M ${a.x} ${a.y} C ${a.x+80} ${a.y}, ${bx-80} ${by}, ${bx} ${by}" stroke="#34d399" stroke-width="2" fill="none" stroke-dasharray="5 4"/>`; }
+  }
+  w.innerHTML=paths; h.innerHTML=hits;
+  h.querySelectorAll('path[data-link]').forEach(p=>p.onclick=()=>{
+    snapshot(); const id=p.dataset.link;
+    doc.canvas.links=doc.canvas.links.filter(l=>l.id!==id);
+    drawWires(); setMsg('已删除连线');
+  });
+}
+
+/* ===== 拖入新卡片 ===== */
+document.querySelectorAll('.palette-item').forEach(src=>src.addEventListener('dragstart',ev=>{
+  ev.dataTransfer.setData('text/plain',src.dataset.type);
+}));
+stage.addEventListener('dragover',ev=>ev.preventDefault());
+stage.addEventListener('drop',ev=>{
+  ev.preventDefault();
+  const type=ev.dataTransfer.getData('text/plain'); if(!type)return;
+  snapshot();
+  const w=screenToWorld(ev.clientX,ev.clientY);
+  const card={id:uid(type),cardType:type,label:'',x:Math.round(w.x-NODE_W/2),y:Math.round(w.y-NODE_H/2),color:null,settings:{}};
+  if(type==='session'){
+    const s=newSession(); doc.sessions.push(s); card.id=s.sessionId; card.label=s.sessionId;
+  } else {
+    card.label=({transformer:'Transformer',sink:'出口',placeholder:'占位'})[type]||type;
+    card.settings={name:card.label,expression:''};
+  }
+  doc.canvas.cards.push(card);
+  render(); setMsg('已添加 '+card.label,'ok');
+  if(type==='session') openDialog(card.id);
+});
+
+/* ===== 弹窗：Session 全属性编辑 ===== */
+function field(label,key,val,hint,type){ type=type||'text'; const v=val===null||val===undefined?'':val;
+  return `<div class="field"><label>${esc(label)}</label><input id="f-${key}" type="${type}" value="${esc(v)}">${hint?`<div class="hint">${esc(hint)}</div>`:''}</div>`; }
+function sel(label,key,val,opts){
+  return `<div class="field"><label>${esc(label)}</label><select id="f-${key}"><option value="">— 未设置 —</option>${opts.map(o=>`<option value="${esc(o.v)}" ${String(val??'')===String(o.v)?'selected':''}>${esc(o.t)}</option>`).join('')}</select></div>`; }
+function channelHtml(c,i){
+  const srv=c.direction==='Server';
+  return `<div class="chrow" data-ci="${i}"><div class="chtop">
+    <input id="c-${i}-channelId" value="${esc(c.channelId||'')}" placeholder="通道 Id">
+    <select id="c-${i}-direction"><option value="Client" ${!srv?'selected':''}>客户端</option><option value="Server" ${srv?'selected':''}>服务端</option></select>
+    <button class="del" data-del="${i}">删</button></div>
+    <div class="row3">
+      <div class="field"><label>地址</label><input id="c-${i}-host" value="${esc(srv?(c.host||'0.0.0.0'):(c.endpoints?.[0]?.host||'127.0.0.1'))}"></div>
+      <div class="field"><label>端口</label><input id="c-${i}-port" type="number" value="${esc(srv?(c.port??0):(c.endpoints?.[0]?.port??0))}"></div>
+      <div class="field"><label>会话模式</label><select id="c-${i}-acceptMode"><option value="Replace" ${c.acceptMode!=='Multi'?'selected':''}>替换</option><option value="Multi" ${c.acceptMode==='Multi'?'selected':''}>多会话</option></select></div></div>
+    <div class="row3">
+      <div class="field"><label>初始退避 ms</label><input id="c-${i}-ri" type="number" value="${esc(c.retry?.initialMs??500)}"></div>
+      <div class="field"><label>退避上限 ms</label><input id="c-${i}-rm" type="number" value="${esc(c.retry?.maxMs??30000)}"></div>
+      <div class="field"><label>拨号超时 ms</label><input id="c-${i}-ct" type="number" value="${esc(c.retry?.connectTimeoutMs??3000)}"></div></div>
+  </div>`;
+}
+function protoFields(){
+  const s=editing.data;
+  const p=protocols.find(x=>x.kindId===s.kindId);
+  if(!p||!p.fields||!p.fields.length)return '<div class="hint">该协议没有额外参数</div>';
+  return p.fields.map(f=>{
+    const cur=(s.kindSettings||{})[f.key], v=cur===undefined?(f.defaultValue??''):(typeof cur==='object'?JSON.stringify(cur):cur);
+    return `<div class="field"><label>${esc(f.label)}</label><input id="p-${esc(f.key)}" value="${esc(v)}" placeholder="${esc(f.placeholder||'')}">${f.help?`<div class="hint">${esc(f.help)}</div>`:''}</div>`;
+  }).join('');
+}
+function openDialog(cardId){
+  editingCardId=cardId;
+  const card=doc.canvas.cards.find(c=>c.id===cardId); if(!card)return;
+  if(card.cardType!=='session'){
+    // 辅助卡片用简版弹窗
+    editing={kind:'aux',card};
+    $('dlgTitle').textContent='编辑 '+card.cardType;
+    $('dlgBody').innerHTML=`<div class="section"><h4>辅助卡片</h4>
+      ${field('显示名','auxLabel',card.label)}${field('参数 / 表达式','auxExpr',card.settings?.expression||'')}
+      <div class="hint">Transformer / Placeholder / Sink 只参与画布数据流，不参与部署配置</div></div>`;
+    $('btnDelete').style.display=''; $('overlay').classList.add('open'); return;
+  }
+  isNew=false;
+  const s=findSession(cardId);
+  editing={kind:'session',card,data:JSON.parse(JSON.stringify(s))};
+  $('btnDelete').style.display='';
+  renderDialog(); $('overlay').classList.add('open');
+}
+function renderDialog(){
+  const s=editing.data, hb=s.heartbeat||{}, hs=s.handshake||{}, lm=s.limits||{};
+  $('dlgTitle').textContent='编辑 Session：'+s.sessionId;
+  $('dlgBody').innerHTML=`
+    <div class="section"><h4>基本信息</h4><div class="row">
+      ${field('Session Id','sessionId',s.sessionId,'一台设备一个 Session')}
+      ${sel('协议 / 帧解析器','kindId',s.kindId,protocols.map(p=>({v:p.kindId,t:p.displayName})))}</div>
+      ${sel('编解码器（一个 Session 一个）','codecId',s.codecId,codecs.map(c=>({v:c.codecId,t:c.displayName})))}
+      ${field('默认写通道','defaultWriteChannelId',s.defaultWriteChannelId,'多客户端通道时指定')}</div>
+    <div class="section"><h4>协议参数（帧解析器参数）</h4><div id="protoFields">${protoFields()}</div></div>
+    <div class="section"><h4>通道（每条 = 一条 TCP 连接，方向自由组合）</h4>
+      <div id="channels">${(s.channels||[]).map(channelHtml).join('')}</div>
+      <button class="btn" id="btnAddCh">+ 添加通道</button></div>
+    <div class="section"><h4>握手 / 心跳</h4><div class="row3">
+      ${field('握手超时 ms','hs',hs.timeoutMs??3000,'','number')}
+      ${field('心跳开关 true/false','hbe',hb.enabled??false)}
+      ${field('心跳间隔 ms','hbi',hb.intervalMs??5000,'','number')}</div><div class="row3">
+      ${field('允许失联次数','hbm',hb.misses??3,'','number')}
+      ${field('静默上限 ms','hbs',hb.silentMs??20000,'','number')}
+      ${field('探测超时 ms','hbr',hb.responseTimeoutMs??2000,'','number')}</div></div>
+    <div class="section"><h4>资源上限</h4><div class="row3">
+      ${field('最大帧字节','lmf',lm.maxFrameSize??65536,'','number')}
+      ${field('读缓冲','lmb',lm.readBufferSize??8192,'','number')}
+      ${field('写队列','lmq',lm.maxWriteQueue??256,'','number')}</div><div class="row3">
+      ${field('每通道连接上限','lmc',lm.maxConnectionsPerChannel??64,'','number')}
+      ${field('停机超时','lmt',lm.stopTimeoutMs??3000,'','number')}
+      ${field('消息队列','lmm',lm.maxMessageQueue??256,'','number')}</div></div>`;
+  $('f-kindId').onchange=()=>{ collect(); renderDialog(); };
+  $('btnAddCh').onclick=()=>{ collect(); editing.data.channels.push(newChannel()); renderDialog(); };
+  $('dlgBody').querySelectorAll('[data-del]').forEach(b=>b.onclick=()=>{ collect(); editing.data.channels.splice(parseInt(b.dataset.del,10),1); renderDialog(); });
+}
+function collect(){
+  if(editing.kind==='aux'){
+    editing.card.label=$('f-auxLabel').value||editing.card.label;
+    editing.card.settings=editing.card.settings||{};
+    editing.card.settings.expression=$('f-auxExpr').value||'';
+    return;
+  }
+  const g=id=>$(id)?.value, num=(id,d)=>{const v=g(id);return v===''||v===undefined?d:(parseFloat(v)||0);};
+  const s=editing.data;
+  const oldId=s.sessionId;
+  s.sessionId=g('f-sessionId')||oldId;
+  s.kindId=g('f-kindId')||''; s.codecId=g('f-codecId')||null;
+  s.defaultWriteChannelId=g('f-defaultWriteChannelId')||null;
+  s.handshake={timeoutMs:num('f-hs',3000)};
+  s.heartbeat={enabled:String(g('f-hbe')).toLowerCase()==='true',intervalMs:num('f-hbi',5000),
+    misses:num('f-hbm',3),silentMs:num('f-hbs',20000),responseTimeoutMs:num('f-hbr',2000)};
+  s.limits={maxFrameSize:num('f-lmf',65536),readBufferSize:num('f-lmb',8192),maxWriteQueue:num('f-lmq',256),
+    maxConnectionsPerChannel:num('f-lmc',64),stopTimeoutMs:num('f-lmt',3000),frameCacheTimeoutMs:5000,maxMessageQueue:num('f-lmm',256)};
+  const p=protocols.find(x=>x.kindId===s.kindId), ks={};
+  if(p&&p.fields)for(const f of p.fields){ const v=g('p-'+f.key); if(v===undefined||v==='')continue;
+    ks[f.key]=(v==='true'||v==='false')?(v==='true'):(v.trim()!==''&&!isNaN(Number(v))?Number(v):v); }
+  s.kindSettings=Object.keys(ks).length?ks:null;
+  s.channels=[...$('dlgBody').querySelectorAll('.chrow')].map(r=>{
+    const i=r.dataset.ci, dir=$('c-'+i+'-direction').value, host=$('c-'+i+'-host').value||'127.0.0.1', port=parseFloat($('c-'+i+'-port').value)||0;
+    const base={channelId:$('c-'+i+'-channelId').value||('ch-'+i),direction:dir,
+      retry:{initialMs:parseFloat($('c-'+i+'-ri').value)||500,maxMs:parseFloat($('c-'+i+'-rm').value)||30000,jitter:0.2,connectTimeoutMs:parseFloat($('c-'+i+'-ct').value)||3000},
+      acceptMode:$('c-'+i+'-acceptMode').value,backlog:16,maxConnections:64};
+    if(dir==='Server'){base.host=host;base.port=port;base.endpoints=[];}
+    else{base.endpoints=[{host,port,settleMs:0}];base.host='0.0.0.0';base.port=0;}
+    return base; });
+  // 若改了 SessionId，同步卡片 id 与连线端点
+  if(s.sessionId!==oldId){
+    editing.card.id=s.sessionId; editing.card.label=s.sessionId;
+    doc.canvas.links.forEach(l=>{ if(l.from===oldId)l.from=s.sessionId; if(l.to===oldId)l.to=s.sessionId; });
+  }
+}
+function removeCard(id){
+  const c=doc.canvas.cards.find(x=>x.id===id);
+  doc.canvas.cards=doc.canvas.cards.filter(x=>x.id!==id);
+  doc.canvas.links=doc.canvas.links.filter(l=>l.from!==id&&l.to!==id);
+  if(c?.cardType==='session')doc.sessions=doc.sessions.filter(s=>s.sessionId!==id);
+  editingCardId=null; render(); setMsg('已删除卡片');
+}
+function closeDialog(){ $('overlay').classList.remove('open'); editing=null; }
+$('btnOk').onclick=()=>{
+  if(!editing)return;
+  collect();
+  if(editing.kind==='session'){
+    const s=editing.data;
+    if(!s.sessionId.trim()){toast('Session Id 不能为空','bad');return;}
+    if(!s.channels||!s.channels.length){toast('至少一个通道','bad');return;}
+    const dup=doc.sessions.find(x=>x.sessionId===s.sessionId&&x!==findSession(editingCardId));
+    if(dup){toast('Session Id 重复','bad');return;}
+    const idx=doc.sessions.findIndex(x=>x.sessionId===editingCardId)||doc.sessions.findIndex(x=>x.sessionId===s.sessionId);
+    const real=doc.sessions.findIndex(x=>x.sessionId===editingCardId||x.sessionId===s.sessionId);
+    if(real>=0)doc.sessions[real]=s; else doc.sessions.push(s);
+  }
+  closeDialog(); render(); setMsg('已保存卡片（点「保存到文件」写回磁盘）','ok');
+};
+$('btnCancel').onclick=closeDialog;
+$('overlay').onclick=e=>{if(e.target===$('overlay'))closeDialog();};
+$('btnDelete').onclick=()=>{ if(editingCardId){snapshot();removeCard(editingCardId);closeDialog();} };
+
+/* ===== 顶栏动作 ===== */
+$('btnSave').onclick=async()=>{ try{ const r=await api('/api/save',doc); setMsg(r.save?.message||'已保存','ok'); toast('已写回加载的文件','ok'); }
+  catch(e){setMsg('保存失败：'+e.message,'bad');toast('保存失败','bad');} };
+async function download(q,name){ const r=await fetch('/api/export?'+q); const b=await r.blob();
+  const a=document.createElement('a');a.href=URL.createObjectURL(b);a.download=name;a.click();URL.revokeObjectURL(a.href); }
+$('btnExport').onclick=()=>download('name=orchestration','orchestration.json');
+$('btnExportDeploy').onclick=()=>download('deploy=1&name=sessions','sessions.json');
+$('btnImport').onclick=()=>$('fileImport').click();
+$('fileImport').onchange=async e=>{ const f=e.target.files?.[0];if(!f)return;
+  try{ const text=await f.text(); const r=await api('/api/import',JSON.parse(text));
+    doc=r.document; render(); setMsg('已导入 '+doc.sessions.length+' 个 Session','ok'); }
+  catch(err){setMsg('导入失败：'+err.message,'bad');} finally{e.target.value='';} };
+$('btnUndo').onclick=undo; $('btnRedo').onclick=redo;
+$('btnFit').onclick=()=>{
+  if(!doc.canvas.cards.length){view={x:0,y:0,zoom:1};applyView();return;}
+  const xs=doc.canvas.cards.map(c=>c.x),ys=doc.canvas.cards.map(c=>c.y);
+  const minX=Math.min(...xs),minY=Math.min(...ys),maxX=Math.max(...xs)+NODE_W,maxY=Math.max(...ys)+NODE_H;
+  const r=stage.getBoundingClientRect();
+  const z=Math.min(1.3,Math.max(0.25,Math.min((r.width-80)/(maxX-minX),(r.height-80)/(maxY-minY))));
+  view={x:(r.width-(maxX-minX)*z)/2-minX*z,y:(r.height-(maxY-minY)*z)/2-minY*z,zoom:z};applyView();
+};
+$('zoomIn').onclick=()=>{view.zoom=Math.min(2.5,view.zoom*1.15);applyView();};
+$('zoomOut').onclick=()=>{view.zoom=Math.max(0.25,view.zoom/1.15);applyView();};
+
+/* ===== 初始化 ===== */
+(async()=>{
+  try{ const r=await api('/api/document');
+    doc=r.document||doc; protocols=r.protocols||[]; codecs=r.codecs||[]; filePath=r.filePath||null;
+    $('fileBadge').textContent=filePath?('文件：'+filePath.split('/').pop()):'未关联文件';
+    $('btnSave').disabled=!filePath;
+    applyView(); render(); syncHist();
+    setMsg(filePath?('已加载 '+filePath):'未关联文件，可导出','ok');
+  }catch(e){setMsg('加载失败：'+e.message,'bad');}
+})();
+</script>
+</body>
+</html>

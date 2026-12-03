@@ -752,14 +752,9 @@ public sealed class OrchestrationEngineTests
     }
 
     [Fact]
-    public void Should_LoadInitialGraphFromConfigFileNotHardcodedCode()
+    public void Should_LoadInitialConfigFromFileNotHardcodedCode()
     {
-        // 样例初始化必须来自配置文件，而不是前端或 C# 里硬编码节点。
-        var html = File.ReadAllText(FindIndexHtml());
-        Assert.Contains("初始图一律来自后端", html);
-        // 前端不应再自己造示例节点。
-        Assert.DoesNotContain("const c = mk('client'", html);
-
+        // 新编辑器启动时从配置文件加载整份文档，不在代码里硬编码 Session。
         var sampleDir = Path.Combine(
             Path.GetDirectoryName(FindIndexHtml())!, "..", "..", "..", "samples",
             "LiteDriver.Orchestration.Sample");
@@ -767,8 +762,15 @@ public sealed class OrchestrationEngineTests
         Assert.True(File.Exists(config), "样例必须自带默认配置文件");
 
         using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(config));
-        var nodes = doc.RootElement.GetProperty("graph").GetProperty("nodes");
-        Assert.True(nodes.GetArrayLength() > 0, "默认配置必须含节点");
+        var sessions = doc.RootElement.GetProperty("sessions");
+        Assert.True(sessions.GetArrayLength() >= 2, "默认配置必须含多个 Session");
+        Assert.True(doc.RootElement.TryGetProperty("canvas", out _), "文档必须含画布信息");
+
+        // 前端不再自己造示例节点。
+        var html = File.ReadAllText(Path.Combine(
+            Path.GetDirectoryName(FindIndexHtml())!, "editor.html"));
+        Assert.DoesNotContain("const c = mk('client'", html);
+        Assert.Contains("/api/document", html);
     }
 
     [Fact]

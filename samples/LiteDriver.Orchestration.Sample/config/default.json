@@ -1,98 +1,197 @@
 {
   "formatVersion": 1,
-  "name": "默认示例",
-  "graph": {
-    "revision": 0,
-    "nodes": [
-      {
-        "id": "client-1",
-        "nodeType": "client",
-        "label": "设备通道 · 下发",
-        "x": 40,
-        "y": 40,
-        "settings": {
-          "kindId": "length-prefix",
-          "endpoints": "127.0.0.1:9900",
-          "retryInitialMs": "500",
-          "retryMaxMs": "30000",
-          "connectTimeoutMs": "3000",
-          "sessionId": "device-1",
-          "codecId": "text"
+  "name": "默认编排",
+  "sessions": [
+    {
+      "sessionId": "device-1",
+      "kindId": "length-prefix",
+      "codecId": "text",
+      "kindSettings": null,
+      "codecSettings": null,
+      "defaultWriteChannelId": null,
+      "handshake": {
+        "timeoutMs": 3000
+      },
+      "heartbeat": {
+        "enabled": false,
+        "intervalMs": 5000,
+        "misses": 3,
+        "silentMs": 20000,
+        "responseTimeoutMs": 2000
+      },
+      "limits": {
+        "maxFrameSize": 65536,
+        "readBufferSize": 8192,
+        "maxWriteQueue": 256,
+        "maxConnectionsPerChannel": 64,
+        "stopTimeoutMs": 3000,
+        "frameCacheTimeoutMs": 5000,
+        "maxMessageQueue": 256
+      },
+      "channels": [
+        {
+          "channelId": "cmd",
+          "direction": "Client",
+          "endpoints": [
+            {
+              "host": "127.0.0.1",
+              "port": 502,
+              "settleMs": 0
+            }
+          ],
+          "retry": {
+            "initialMs": 500,
+            "maxMs": 30000,
+            "jitter": 0.2,
+            "connectTimeoutMs": 3000
+          },
+          "host": "0.0.0.0",
+          "port": 0,
+          "backlog": 16,
+          "acceptMode": "Replace",
+          "maxConnections": 64
+        },
+        {
+          "channelId": "report",
+          "direction": "Server",
+          "endpoints": [],
+          "retry": {
+            "initialMs": 500,
+            "maxMs": 30000,
+            "jitter": 0.2,
+            "connectTimeoutMs": 3000
+          },
+          "host": "0.0.0.0",
+          "port": 9001,
+          "backlog": 16,
+          "acceptMode": "Replace",
+          "maxConnections": 64
         }
+      ]
+    },
+    {
+      "sessionId": "device-2",
+      "kindId": "length-prefix",
+      "codecId": "text",
+      "kindSettings": null,
+      "codecSettings": null,
+      "defaultWriteChannelId": null,
+      "handshake": {
+        "timeoutMs": 3000
+      },
+      "heartbeat": {
+        "enabled": false,
+        "intervalMs": 5000,
+        "misses": 3,
+        "silentMs": 20000,
+        "responseTimeoutMs": 2000
+      },
+      "limits": {
+        "maxFrameSize": 65536,
+        "readBufferSize": 8192,
+        "maxWriteQueue": 256,
+        "maxConnectionsPerChannel": 64,
+        "stopTimeoutMs": 3000,
+        "frameCacheTimeoutMs": 5000,
+        "maxMessageQueue": 256
+      },
+      "channels": [
+        {
+          "channelId": "listen",
+          "direction": "Server",
+          "endpoints": [],
+          "retry": {
+            "initialMs": 500,
+            "maxMs": 30000,
+            "jitter": 0.2,
+            "connectTimeoutMs": 3000
+          },
+          "host": "0.0.0.0",
+          "port": 9002,
+          "backlog": 16,
+          "acceptMode": "Replace",
+          "maxConnections": 64
+        }
+      ]
+    }
+  ],
+  "canvas": {
+    "cards": [
+      {
+        "id": "device-1",
+        "cardType": "session",
+        "label": "device-1",
+        "x": 80,
+        "y": 80,
+        "color": null,
+        "settings": {}
       },
       {
-        "id": "handler-1",
-        "nodeType": "handler",
-        "label": "处理器",
-        "x": 720,
-        "y": 40,
+        "id": "transformer-1",
+        "cardType": "transformer",
+        "label": "转大写",
+        "x": 400,
+        "y": 80,
+        "color": null,
         "settings": {
-          "handlerId": "echo",
-          "mode": "log"
-        }
-      },
-      {
-        "id": "server-1",
-        "nodeType": "server",
-        "label": "设备通道 · 上报",
-        "x": 40,
-        "y": 330,
-        "settings": {
-          "kindId": "length-prefix",
-          "host": "127.0.0.1",
-          "port": "9900",
-          "sessionMode": "replace",
-          "maxSessions": "64",
-          "sessionId": "device-1",
-          "codecId": "text"
+          "name": "转大写",
+          "expression": "upper"
         }
       },
       {
         "id": "sink-1",
-        "nodeType": "sink",
+        "cardType": "sink",
         "label": "出口",
         "x": 720,
-        "y": 330,
+        "y": 80,
+        "color": null,
         "settings": {
-          "sinkId": "queue",
-          "target": "demo"
+          "name": "出口"
         }
+      },
+      {
+        "id": "device-2",
+        "cardType": "session",
+        "label": "device-2",
+        "x": 80,
+        "y": 330,
+        "color": null,
+        "settings": {}
       },
       {
         "id": "placeholder-1",
-        "nodeType": "placeholder",
+        "cardType": "placeholder",
         "label": "占位",
-        "x": 1060,
+        "x": 400,
         "y": 330,
+        "color": null,
         "settings": {
-          "targetNode": "sink-1",
-          "targetPort": "in"
+          "name": "占位"
         }
       }
     ],
-    "edges": [
+    "links": [
       {
-        "id": "e1",
-        "from": "client-1",
+        "id": "link-1",
+        "from": "device-1",
         "fromPort": "out",
-        "to": "handler-1",
+        "to": "transformer-1",
         "toPort": "in"
       },
       {
-        "id": "e2",
-        "from": "handler-1",
-        "fromPort": "ok",
-        "to": "client-1",
-        "toPort": "tx"
-      },
-      {
-        "id": "e3",
-        "from": "server-1",
+        "id": "link-2",
+        "from": "transformer-1",
         "fromPort": "out",
         "to": "sink-1",
         "toPort": "in"
+      },
+      {
+        "id": "link-3",
+        "from": "device-2",
+        "fromPort": "out",
+        "to": "placeholder-1",
+        "toPort": "in"
       }
     ]
-  },
-  "sessions": null
+  }
 }

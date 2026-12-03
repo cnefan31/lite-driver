@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""编排服务端到端验证：热应用、端口回写、客户端连通、增删节点，全程不重启进程。"""
+"""新会话编排编辑器的端到端验证：多 Session、辅助卡片、连线、保存到文件、导出/导入。"""
 import json
 import os
 import sys
@@ -7,6 +7,7 @@ import time
 import urllib.request
 
 BASE = os.environ.get("ORCH_BASE", "http://127.0.0.1:8110")
+failures = 0
 
 
 def call(path, payload=None):
@@ -14,241 +15,149 @@ def call(path, payload=None):
         req = urllib.request.Request(BASE + path)
     else:
         req = urllib.request.Request(
-            BASE + path, data=json.dumps(payload).encode(),
-            headers={"Content-Type": "application/json"}, method="POST")
+            BASE + path,
+            data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
     with urllib.request.urlopen(req, timeout=30) as resp:
-        body = json.load(resp)
-    if not body.get("ok"):
-        raise RuntimeError(f"{path} 失败: {body.get('error')}")
-    return body["data"]
+        return json.loads(resp.read())
 
 
 def fail(msg):
-    print(f"  FAIL {msg}")
+    global failures
+    failures += 1
+    print("  FAIL", msg)
     return 1
 
 
+def ok(msg):
+    print("  ", msg)
+
+
 def main():
-    failures = 0
+    global failures
 
-    # 1) 节点类型目录：设备节点独立，协议/编解码器是自身字段，不再是画布节点
-    types = call("/api/nodetypes")
-    ids = [t["typeId"] for t in types]
-    print(f"节点类型 {len(types)} 种: {ids}")
-    for need in ("client", "server", "transform", "handler", "sink"):
-        if need not in ids:
-            failures += fail(f"缺少节点类型 {need}")
-    if "decoder" in ids or "encoder" in ids:
-        failures += fail("编解码器是 Session 属性，不应再是独立节点类型")
-    if "protocol" in ids:
-        failures += fail("协议不应再是独立节点（它是设备自身字段）")
-    if "codec" in ids:
-        failures += fail("编解码器是 Session 属性，不应有独立 codec 节点")
-
-    # 2) 设备节点：tx 发送输入 + out 上报输出；协议与编解码器是自身字段
-    for dev in ("client", "server"):
-        t = next(x for x in types if x["typeId"] == dev)
-        ins = [p["id"] for p in t["ports"] if p["direction"] == "Input"]
-        outs = [p["id"] for p in t["ports"] if p["direction"] == "Output"]
-        portTypes = {p["id"]: p["dataType"] for p in t["ports"]}
-        if ins != ["tx"]:
-            failures += fail(f"{dev} 输入端口应只有 tx，实际 {ins}")
-        if "out" not in outs:
-            failures += fail(f"{dev} 缺少 out 输出端口")
-        if portTypes.get("tx") != "IMessage" or portTypes.get("out") != "IMessage":
-            failures += fail(f"{dev} 收发应为 IMessage（codec 内置于 Session），实际 {portTypes}")
-        keys = [f["key"] for f in t["fields"]]
-        if "kindId" not in keys:
-            failures += fail(f"{dev} 缺少 kindId 自身字段")
-        if "codecId" not in keys:
-            failures += fail(f"{dev} 缺少 codecId 字段（一个 Session 一个 codec）")
-    print("  设备节点：tx/out 均为 IMessage，协议与 codecId 均为自身字段")
-
-    # 3) 类型约束：设备输出 IMessage，可直接连处理器；codec 在设备内部。
-    good = call("/api/connectable", {
-        "fromNodeType": "client", "fromPort": "out",
-        "toNodeType": "handler", "toPort": "in"})
-    if not good["ok"]:
-        failures += fail("客户端 IMessage 输出直连处理器被误拒")
+    # 1) 文档：多个 Session，每个可有多通道
+    r = call("/api/document")
+    if not r.get("ok"):
+        return fail("读取文档失败") or failures
+    doc = r["document"]
+    sessions = doc.get("sessions") or []
+    print(f"=== 多 Session 配置 ===")
+    print(f"  Session 数={len(sessions)}")
+    if len(sessions) < 2:
+        fail("至少要能管理多个 Session")
     else:
-        print("  客户端→处理器 直接允许（codec 内置，无需中间节点）")
-
-    # 3) 首次应用：完整链路（客户端→编解码→处理器；服务端 Port=0）
-    graph = {
-        "revision": 0,
-        "nodes": [
-            {"id": "srv", "nodeType": "server", "label": "服务端", "x": 40, "y": 340,
-             "settings": {"kindId": "length-prefix", "codecId": "text",
-                          "host": "127.0.0.1", "port": "0", "maxSessions": "8"}},
-            {"id": "cli", "nodeType": "client", "label": "客户端", "x": 40, "y": 90,
-             "settings": {"kindId": "length-prefix", "codecId": "text",
-                          # 首轮先用占位端口；但把退避压到很小，
-                          # 避免连错地址累积退避后拖慢热更新后的重连
-                          "endpoints": "127.0.0.1:1",
-                          "retryInitialMs": "200", "retryMaxMs": "1000"}},
-            {"id": "h", "nodeType": "handler", "label": "处理器", "x": 560, "y": 90,
-             "settings": {"handlerId": "log", "mode": "log"}},
-            {"id": "sk", "nodeType": "sink", "label": "出口", "x": 560, "y": 340,
-             "settings": {"sinkId": "queue", "target": "q1"}},
-        ],
-        "edges": [
-            # codec 内置于设备，链路直接连接设备与业务节点
-            {"id": "e1", "from": "cli", "fromPort": "out", "to": "h", "toPort": "in"},
-            {"id": "e2", "from": "srv", "fromPort": "out", "to": "sk", "toPort": "in"},
-            {"id": "e3", "from": "h", "fromPort": "ok", "to": "cli", "toPort": "tx"},
-        ],
-    }
-    r1 = call("/api/apply", graph)
-    if not r1["ok"]:
-        failures += fail(f"首次应用失败: {r1['issues']}")
-        print(json.dumps({"failures": failures}))
-        return failures
-
-    time.sleep(2)
-    port = int([n for n in call("/api/graph")["nodes"] if n["nodeType"] == "server"][0]["settings"]["port"])
-    print(f"  服务端实际端口={port}（已回写进图）")
-    if port <= 0:
-        failures += fail("端口未回写")
-
-    # 5) 校验负例：设备缺协议必须被拒，且定位到节点
-    bad = json.loads(json.dumps(graph))
-    for n in bad["nodes"]:
-        if n["id"] == "cli":
-            n["settings"]["kindId"] = ""
-    v = call("/api/validate", bad)
-    if v["ok"]:
-        failures += fail("孤立服务端节点未被拒绝")
+        ok("可管理多个 Session")
+    for s in sessions:
+        channels = s.get("channels") or []
+        print(f"    {s['sessionId']}: {[(c['channelId'], c['direction']) for c in channels]}")
+        if not s.get("kindId"):
+            fail(f"{s['sessionId']} 缺少协议/帧解析器")
+        if not s.get("codecId"):
+            fail(f"{s['sessionId']} 缺少编解码器")
+        if not channels:
+            fail(f"{s['sessionId']} 没有通道")
+    multi = any(len(s.get("channels") or []) > 1 for s in sessions)
+    if not multi:
+        fail("没有任何 Session 含多条通道")
     else:
-        assert any(i.get("code") == "node_invalid" for i in v["issues"]), "未报节点配置非法"
-        print(f"  校验拒绝且定位到节点: {v['issues'][0]['code']}")
+        ok("存在多通道 Session")
 
-    # 5) 热更新客户端指向真实端口 -> 应连通
-    for n in graph["nodes"]:
-        if n["id"] == "srv":
-            n["settings"]["port"] = str(port)
-        if n["id"] == "cli":
-            n["settings"]["endpoints"] = f"127.0.0.1:{port}"
-    r2 = call("/api/apply", graph)
-    if not r2["ok"]:
-        failures += fail(f"热更新失败: {r2['issues']}")
-    # 轮询等待链路真正建立：客户端 Ready 与入站会话登记不是同一时刻完成，
-    # 固定 sleep 在慢速 CI 上会读到 inboundSessions=0。
-    # 热更新后客户端需先断开旧连接、按退避重连到新端口，再等服务端 accept 登记会话。
-    # 这三步在慢速 CI 上可能超过 15 秒，故放宽到 45 秒，并同时要求两者成立。
-    # 热更新后需要：客户端断开旧连接 → 按退避重连新端口 → 服务端 accept 登记会话。
-    # CI 慢机器上退避与调度延迟可能累积，给足 120 秒；本地通常 1 秒内完成。
-    st = None
-    deadline = time.time() + 120
-    while time.time() < deadline:
-        st = call("/api/state")
-        if st["readyClients"] >= 1 and st["inboundSessions"] >= 1:
-            break
-        time.sleep(0.5)
-
-    print(f"  readyClients={st['readyClients']} inboundSessions={st['inboundSessions']}"
-          f"（端口 {port}）")
-    if st["readyClients"] < 1:
-        failures += fail("客户端未就绪")
-    if st["inboundSessions"] < 1:
-        # 诊断：确认客户端实际指向的端点与服务端端口是否一致
-        try:
-            g = call("/api/graph")["nodes"]
-            cli_eps = next((n["settings"].get("endpoints") for n in g if n["id"] == "cli"), None)
-            srv_port = next((n["settings"].get("port") for n in g if n["nodeType"] == "server"), None)
-            print(f"  诊断: cli.endpoints={cli_eps!r} srv.port={srv_port!r} 期望端口={port}")
-            for n in st.get("nodes", []):
-                print(f"  诊断: {n.get('id')} kind={n.get('kind')} state={n.get('state')}")
-        except Exception as ex:
-            print(f"  诊断失败: {ex}")
-        failures += fail(f"服务端未收到会话（等待 120s，端口 {port}）")
-
-    # 6) 运行期新增服务端节点（不重启），自带 codec，直接连出口
-    graph["nodes"].append({"id": "srv2", "nodeType": "server", "label": "服务端2",
-                           "settings": {"kindId": "length-prefix", "codecId": "text",
-                                        "host": "127.0.0.1", "port": "0", "maxSessions": "4"}})
-    # 同一输入端口只接一条：先把 sk.in 上原有的连线移除
-    graph["edges"] = [e for e in graph["edges"] if not (e["to"] == "sk" and e["toPort"] == "in")]
-    graph["edges"].append({"id": "e5", "from": "srv2", "fromPort": "out", "to": "sk", "toPort": "in"})
-    r3 = call("/api/apply", graph)
-    if not r3["ok"]:
-        failures += fail(f"新增节点失败: {r3['issues']}")
-    time.sleep(2)
-    st2 = call("/api/state")
-    listening = [n for n in st2["nodes"] if n["kind"] == "server" and n["port"] > 0]
-    listening.sort(key=lambda n: n["port"])
-    print(f"  监听端点数={len(listening)} ports={[n['port'] for n in listening]}")
-    if len(listening) < 2:
-        failures += fail("新增的服务端未监听")
-    # 原服务端端口不应漂移
-    if port not in [n["port"] for n in listening]:
-        failures += fail(f"原服务端端口漂移，期望仍含 {port}，实际 {[n['port'] for n in listening]}")
-
-    # 7) 删除第二个服务端
-    graph["nodes"] = [n for n in graph["nodes"] if n["id"] != "srv2"]
-    graph["edges"] = [e for e in graph["edges"] if e["from"] != "srv2" and e["to"] != "srv2"]
-    # 恢复出口的连线，否则 sk.in 变成悬空必连端口（codec 内置，srv 直接连 sk）
-    if not any(e["to"] == "sk" and e["toPort"] == "in" for e in graph["edges"]):
-        graph["edges"].append({"id": "e7", "from": "srv", "fromPort": "out", "to": "sk", "toPort": "in"})
-    r4 = call("/api/apply", graph)
-    time.sleep(2)
-    st3 = call("/api/state")
-    remaining = [n for n in st3["nodes"] if n["kind"] == "server"]
-    print(f"  删除后监听端点数={len(remaining)}")
-    if len(remaining) != 1:
-        failures += fail("删除节点后监听数不正确")
-
-    # 8) 发送链路：设备节点应有 tx 输入端口，且 /api/send 可用
-    for dev in ("client", "server"):
-        t = next(x for x in types if x["typeId"] == dev)
-        if not any(p["id"] == "tx" and p["direction"] == "Input" for p in t["ports"]):
-            failures += fail(f"{dev} 缺少发送输入端口 tx")
-    print("  设备节点具备 tx 发送输入端口")
-
-    # 8b) 闭环已在初始图建立，此处验证按结果路由
-    rclose = call("/api/apply", graph)
-    if not rclose["ok"]:
-        failures += fail(f"闭环应用失败: {rclose['issues']}")
+    # 2) 画布：辅助卡片与连线
+    canvas = doc.get("canvas") or {}
+    cards = canvas.get("cards") or []
+    links = canvas.get("links") or []
+    print("=== 画布 ===")
+    types = {c.get("cardType") for c in cards}
+    print(f"  卡片={len(cards)} 类型={sorted(types)} 连线={len(links)}")
+    for need in ("session", "transformer", "placeholder", "sink"):
+        if need not in types:
+            fail(f"缺少 {need} 卡片")
+    if not links:
+        fail("画布没有连线")
     else:
-        res = call("/api/process", {"nodeId": "h", "text": "closed-loop"})
-        if not all(r["ok"] for r in res):
-            failures += fail(f"闭环路由失败: {res}")
+        ok("卡片之间有连线")
+
+    # 3) 协议与编解码器候选（弹窗编辑用）
+    protos = r.get("protocols") or []
+    codecs = r.get("codecs") or []
+    print(f"=== 可编辑项 ===  协议={len(protos)} codec={len(codecs)}")
+    if not protos:
+        fail("没有可选协议/帧解析器")
+    if not codecs:
+        fail("没有可选编解码器")
+    with_fields = [p for p in protos if p.get("fields")]
+    if not with_fields:
+        fail("协议没有可编辑参数")
+    else:
+        ok(f"{len(with_fields)} 种协议带参数")
+
+    # 4) 保存：写回启动时加载的文件，并验证落盘内容
+    print("=== 保存回加载的文件 ===")
+    before_path = r.get("filePath")
+    if not before_path:
+        fail("未关联配置文件，无法验证原地保存")
+    else:
+        # 改一个无害字段后保存
+        doc["name"] = "e2e-" + str(int(time.time()))
+        save = call("/api/save", doc)
+        if not save.get("ok"):
+            fail("保存失败：" + str(save.get("error")))
         else:
-            print(f"  闭环路由成功: {[(r['nodeId'], r['status']) for r in res]}")
+            ok(save["save"]["message"])
+            with open(before_path, "r", encoding="utf-8") as f:
+                on_disk = json.load(f)
+            if on_disk.get("name") != doc["name"]:
+                fail("文件内容未更新")
+            else:
+                ok("磁盘文件已写回")
+            # 恢复名称，避免测试反复改动仓库文件
+            on_disk["name"] = "默认编排"
+            with open(before_path, "w", encoding="utf-8") as f:
+                json.dump(on_disk, f, ensure_ascii=False, indent=2)
+                f.write("\n")
 
-    # 正常发送：设备 tx 上游需有 codec 节点
-    send = call("/api/send", {"nodeId": "cli", "text": "verify-tx"})
-    if not send["ok"]:
-        failures += fail(f"客户端发送失败: {send['status']} {send['error']}")
+    # 5) 导出两种形态
+    print("=== 导出 ===")
+    with urllib.request.urlopen(BASE + "/api/export?name=e2e") as resp:
+        full = json.loads(resp.read())
+        disp = resp.headers.get("Content-Disposition", "")
+    if "attachment" not in disp:
+        fail("导出缺少下载响应头")
     else:
-        print(f"  客户端发送 {send['bytesWritten']} 字节，会话 {send['sessionCount']}")
+        ok("带下载响应头")
+    if "canvas" not in full or len(full.get("sessions") or []) != len(sessions):
+        fail("编排导出缺少画布或 Session 不一致")
+    else:
+        ok("编排文档含 sessions + canvas")
 
-        # 7) 编排结果可保存成配置文件，并能从该文件重新导入
-    print("=== 导出 / 导入往返 ===")
-    try:
-        raw = urllib.request.urlopen(BASE + "/api/export?name=ci-doc", timeout=30)
-        disp = raw.headers.get("Content-Disposition") or ""
-        doc = json.loads(raw.read())
-        if doc.get("formatVersion") != 1:
-            failures += fail(f"导出文档格式版本异常: {doc.get('formatVersion')!r}")
-        if not (doc.get("graph") or {}).get("nodes"):
-            failures += fail("导出文档缺少图节点")
-        if not (doc.get("sessions") or []):
-            failures += fail("导出文档缺少运行配置（图应已编译通过）")
-        if "attachment" not in disp:
-            failures += fail(f"导出未声明为下载附件: {disp!r}")
+    with urllib.request.urlopen(BASE + "/api/export?deploy=1") as resp:
+        deploy = json.loads(resp.read())
+    if "canvas" in deploy or "sessions" not in deploy:
+        fail("部署导出应为纯 SessionFileConfig")
+    else:
+        ok("部署配置为纯 sessions（可直接 --config 启动）")
 
-        # call() 已剥掉外层信封，这里拿到的就是 ApplyReport。
-        report = call("/api/import", doc)
-        if report.get("message") != "已应用":
-            failures += fail(f"从导出的文档重新导入失败: {report}")
+    # 6) 导入：往返
+    print("=== 导入 ===")
+    imported = call("/api/import", full)
+    if not imported.get("ok"):
+        fail("导入失败：" + str(imported.get("error")))
+    else:
+        back = imported["document"]
+        if len(back.get("sessions") or []) != len(sessions):
+            fail("导入后 Session 数不一致")
+        elif len((back.get("canvas") or {}).get("links") or []) != len(links):
+            fail("导入后连线数不一致")
         else:
-            print(f"  导出含 {len(doc['graph']['nodes'])} 节点 / {len(doc['sessions'])} 会话，重新导入成功")
-    except Exception as ex:
-        failures += fail(f"导出/导入往返异常: {ex}")
+            ok("导入往返一致")
 
-    print("ALL CHECKS PASSED" if failures == 0 else f"{failures} CHECK(S) FAILED")
     return failures
 
 
 if __name__ == "__main__":
-    sys.exit(0 if main() == 0 else 1)
+    n = main()
+    print(f"{n} CHECK(S) FAILED" if n else "ALL CHECKS PASSED")
+    sys.exit(1 if n else 0)
