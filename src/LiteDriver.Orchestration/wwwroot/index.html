@@ -59,7 +59,7 @@
   /* 画布 */
   /* 无限画布：world 是一个超大虚拟平面，用 transform 平移缩放 */
   /* 无限画布：world 是一个足够大的虚拟平面，内容允许溢出到负坐标区域 */
-  .world{position:absolute;left:0;top:0;width:0;height:0;
+  .world{position:absolute;left:0;top:0;width:12000px;height:12000px;
     transform-origin:0 0;will-change:transform;overflow:visible}
   .canvas-wrap{position:relative;overflow:hidden;cursor:grab;
 
@@ -846,7 +846,7 @@ function beginPan(ev){
   };
 }
 
-world.addEventListener('pointermove', ev => {
+wrap.addEventListener('pointermove', ev => {
   // 拖线中：更新预览线终点（canvas 为 pointer-events:none，移动事件落在这里）
   if(state.linking){
     // 保护：鼠标键已松开却没有收到 pointerup（例如在窗口外松手），
@@ -878,7 +878,7 @@ world.addEventListener('pointermove', ev => {
   }
 });
 
-world.addEventListener('pointerup', async ev => {
+wrap.addEventListener('pointerup', async ev => {
   // 拖线松手：优先吸附目标，其次看指针下方端口
   if(state.linking){
     const snap = state.linking.snap;
@@ -986,7 +986,7 @@ function duplicateNode(id){
 /* 拖动 / 选中 / 连线 */
 let drag = null;
 
-world.addEventListener('pointerdown', ev => {
+wrap.addEventListener('pointerdown', ev => {
   // 空白处按下：开始平移画布（节点与端口的事件由 canvas 处理，不在此处理）
   // 必须排除连线热区：否则这里会开始平移并在 pointerup 时 renderNodes()，
   // 在 click 触发前销毁被点击的 path，表现为"点连线删不掉"。

@@ -616,16 +616,17 @@ public sealed class OrchestrationEngineTests
     [Fact]
     public void Should_LetWorldOverflowSoNegativeCoordinatesAreVisible()
     {
-        // world 若被固定尺寸盒子约束，负坐标节点会落在盒子外被裁掉。
-        // 正确做法是让 world 不占有尺寸、仅靠 overflow:visible 向外延展。
+        // 负坐标节点落在 world 盒子外，必须靠 overflow:visible 才能渲染出来。
+        // world 本身需要有尺寸（否则平移等命中会失效），关键是溢出不被裁剪。
         var html = File.ReadAllText(FindIndexHtml());
 
         var worldRule = html[html.IndexOf(".world{", StringComparison.Ordinal)..];
         worldRule = worldRule[..worldRule.IndexOf('}', StringComparison.Ordinal)];
 
         Assert.Contains("overflow:visible", worldRule);
-        // 固定的大尺寸盒子会把原点钉在左上角，负坐标永远在盒外。
-        Assert.DoesNotContain("width:12000px", worldRule);
+        // 平移改绑 wrap 后，world 需要可命中区域，不能是 0 尺寸。
+        Assert.DoesNotContain("width:0", worldRule);
+        Assert.DoesNotContain("height:0", worldRule);
     }
 
     /// <summary>定位内嵌的前端页面源文件。</summary>
@@ -744,5 +745,32 @@ public sealed class OrchestrationEngineTests
         {
             Assert.Contains(key, source);
         }
+    }
+
+    [Fact]
+    public void Should_BindCanvasPanningToViewportNotWorld()
+    {
+        // 平移必须绑在始终占满视口的 wrap 上，不能绑在 world：
+        // world 若为 0 尺寸（为了让负坐标节点可见），绑在它上面的空白处按下
+        // 收不到事件，画布就拖不动了。这是曾经引入又修掉的回归。
+        var html = File.ReadAllText(FindIndexHtml());
+
+        Assert.Contains("wrap.addEventListener('pointerdown', ev => {", html);
+        Assert.Contains("wrap.addEventListener('pointermove', ev => {", html);
+        Assert.Contains("wrap.addEventListener('pointerup', async ev => {", html);
+        Assert.DoesNotContain("world.addEventListener('pointerdown'", html);
+    }
+
+    [Fact]
+    public void Should_UseScreenToWorldForDropPlacement()
+    {
+        // 新增节点的落点必须经 screenToWorld 换算，
+        // 否则视图平移/缩放后位置错乱，往左放置会失败。
+        var html = File.ReadAllText(FindIndexHtml());
+        var drop = html[html.IndexOf("wrap.addEventListener('drop'", StringComparison.Ordinal)..];
+        drop = drop[..drop.IndexOf("});", StringComparison.Ordinal)];
+
+        Assert.Contains("screenToWorld(ev.clientX, ev.clientY)", drop);
+        Assert.DoesNotContain("ev.clientX - r.left", drop);
     }
 }
