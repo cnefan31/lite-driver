@@ -1520,7 +1520,11 @@ function renderProps(){
         const rs = await api('/api/process', { nodeId: n.id, text });
         if(!rs.length){ box.textContent = '没有下游可路由'; return; }
         box.textContent = rs.map(r => `${r.nodeId}:${r.status}${r.ok ? ` ${r.bytesWritten}B` : ` (${r.error||''})`}`).join(' | ');
-        toast(rs.every(r=>r.ok) ? '已路由' : '部分失败', rs.every(r=>r.ok) ? 'ok' : 'bad');
+        const bytes = rs.reduce((sum,r)=>sum+(r.bytesWritten||0),0);
+        const allOk = rs.every(r=>r.ok);
+        // 全 ok 但一个字节都没写出，说明链路没真正发出去（例如设备未就绪）。
+        const routed = allOk && bytes > 0;
+        toast(routed ? '已路由' : (allOk ? '未实际发出' : '部分失败'), routed ? 'ok' : 'bad');
       }catch(e){ box.textContent = '异常：' + e.message; }
     };
   }

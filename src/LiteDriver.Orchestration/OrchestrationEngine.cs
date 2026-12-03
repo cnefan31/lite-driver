@@ -885,7 +885,7 @@ public sealed class OrchestrationEngine : IAsyncDisposable, INodeTypeCatalogView
                     Detail = $"sink:{outputPort}",
                     TimestampTicks = DateTime.UtcNow.Ticks
                 });
-                results.Add(NodeSendResult.Sent(target.Id, 0, 0));
+                // 出口是链路终点，没有字节要发；真正的落地发生在委托里。
                 continue;
             }
 
@@ -910,7 +910,7 @@ public sealed class OrchestrationEngine : IAsyncDisposable, INodeTypeCatalogView
                     pending.Enqueue((next.To, "out"));
                 }
 
-                results.Add(NodeSendResult.Sent(target.Id, 0, 0));
+                // 编码器只是转发节点，真正的编码与写出由下游设备节点完成。
                 continue;
             }
         }

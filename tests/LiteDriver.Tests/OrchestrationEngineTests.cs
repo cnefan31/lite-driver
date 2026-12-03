@@ -808,4 +808,29 @@ public sealed class OrchestrationEngineTests
         // 输入框内不应拦截普通按键，但撤销快捷键要在画布交互区生效。
         Assert.Contains("e.key.toLowerCase() === 'z'", html);
     }
+
+    [Fact]
+    public async Task Should_NotReportPhantomBytesFromIntermediateNodes()
+    {
+        // 手动处理路由的结果里，中间节点（encoder/transform/sink）不应虚报 Sent 0B。
+        // 真实写出只由末尾设备节点报告，否则页面会显示「已路由」但什么都没发。
+        await using var engine = FlowEngine();
+        var report = await engine.ApplyAsync(LoopGraph(middle: null));
+        Assert.True(report.Ok);
+
+        var results = await engine.ProcessTextAsync("srv", "x");
+        // 图里 srv 既是入口也是出口；结果不应含中间节点的 0B 成功记录。
+        Assert.DoesNotContain(results, r => r.BytesWritten == 0 && r.Ok &&
+                                            r.NodeId is "dec" or "enc" or "tr" or "snk");
+    }
+
+    [Fact]
+    public void Should_ShowNotRoutedWhenNoBytesWritten()
+    {
+        // 前端 toast 不能只看每条记录 ok，否则「全 ok 但 0B」会显示绿色「已路由」。
+        var html = File.ReadAllText(FindIndexHtml());
+        Assert.Contains("rs.reduce((sum,r)=>sum+(r.bytesWritten||0),0)", html);
+        Assert.Contains("未实际发出", html);
+        Assert.Contains("routed ? 'ok' : 'bad'", html);
+    }
 }
