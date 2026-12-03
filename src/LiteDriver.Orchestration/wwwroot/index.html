@@ -59,7 +59,7 @@
   /* 画布 */
   /* 无限画布：world 是一个超大虚拟平面，用 transform 平移缩放 */
   /* 无限画布：world 是一个足够大的虚拟平面，内容允许溢出到负坐标区域 */
-  .world{position:absolute;left:0;top:0;width:12000px;height:12000px;
+  .world{position:absolute;left:0;top:0;width:0;height:0;
     transform-origin:0 0;will-change:transform;overflow:visible}
   .canvas-wrap{position:relative;overflow:hidden;cursor:grab;
 
@@ -336,6 +336,9 @@ const canvas = $('canvas'), wires = $('wires'), wirehits = $('wirehits'),
  * 视图变换：把 world 坐标映射到屏幕。
  * 所有命中测试与拖拽都走 worldToScreen / screenToWorld，避免缩放后坐标错乱。
  */
+/** 节点卡片尺寸（与 CSS 一致），放置与避让都以此为准。 */
+const NODE_W = 300, NODE_H = 170;
+
 function applyView(){
   const v = state.view;
   world.style.transform = `translate(${v.x}px, ${v.y}px) scale(${v.zoom})`;
@@ -917,8 +920,11 @@ wrap.addEventListener('drop', ev => {
   const type = ev.dataTransfer.getData('text/plain');
   const t = state.typeMap[type];
   if(!t) return;
-  const r = wrap.getBoundingClientRect();
-  addNode(type, ev.clientX - r.left - 92, ev.clientY - r.top - 50);
+  // 落点必须换算成 world 坐标，否则视图平移/缩放后新节点会落错位置，
+  // 而且往左侧放置时会因为屏幕坐标减视口偏移而算成错误的负值。
+  // 补偿量按节点真实尺寸算一半，让节点以落点为中心；固定值会在左边缘把节点推出视口。
+  const w = screenToWorld(ev.clientX, ev.clientY);
+  addNode(type, w.x - NODE_W / 2, w.y - NODE_H / 2);
 });
 
 function addNode(type, x, y){
@@ -936,7 +942,7 @@ function addNode(type, x, y){
   }
   // 放置位置避让：与已有节点重叠时按行列错开，避免新节点盖住旧节点。
   // 以落点为基准向右、向下试探，不回退到固定坐标，负坐标同样适用。
-  const NODE_W = 300, NODE_H = 170, GAP = 16;
+  const GAP = 16;
   const startX = Math.round(x), startY = Math.round(y);
   let px = startX, py = startY;
   for(let guard = 0; guard < 60; guard++){

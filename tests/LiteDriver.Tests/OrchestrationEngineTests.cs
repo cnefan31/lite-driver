@@ -598,4 +598,52 @@ public sealed class OrchestrationEngineTests
         var body = await SendAndReadBackAsync(engine, Encoding.ASCII.GetBytes("pass"));
         Assert.Equal("pass", Encoding.ASCII.GetString(body));
     }
+
+    [Fact]
+    public void Should_NotClampNodeCoordinatesToZero()
+    {
+        // 无限画布：节点坐标必须允许负数。历史上出现过 Math.max(0, ...) 钳制，
+        // 导致原点左上方成为死区。前端源码里不得再出现坐标钳制。
+        var html = File.ReadAllText(FindIndexHtml());
+
+        // 拖动赋值必须是直加的，不能包 Math.max(0, ...)。
+        Assert.Contains("n.x = drag.ox + (ev.clientX - drag.startX)", html);
+        Assert.Contains("n.y = drag.oy + (ev.clientY - drag.startY)", html);
+        Assert.DoesNotContain("n.x = Math.max(0", html);
+        Assert.DoesNotContain("n.y = Math.max(0", html);
+    }
+
+    [Fact]
+    public void Should_LetWorldOverflowSoNegativeCoordinatesAreVisible()
+    {
+        // world 若被固定尺寸盒子约束，负坐标节点会落在盒子外被裁掉。
+        // 正确做法是让 world 不占有尺寸、仅靠 overflow:visible 向外延展。
+        var html = File.ReadAllText(FindIndexHtml());
+
+        var worldRule = html[html.IndexOf(".world{", StringComparison.Ordinal)..];
+        worldRule = worldRule[..worldRule.IndexOf('}', StringComparison.Ordinal)];
+
+        Assert.Contains("overflow:visible", worldRule);
+        // 固定的大尺寸盒子会把原点钉在左上角，负坐标永远在盒外。
+        Assert.DoesNotContain("width:12000px", worldRule);
+    }
+
+    /// <summary>定位内嵌的前端页面源文件。</summary>
+    private static string FindIndexHtml()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null)
+        {
+            var candidate = Path.Combine(
+                dir.FullName, "src", "LiteDriver.Orchestration", "wwwroot", "index.html");
+            if (File.Exists(candidate))
+            {
+                return candidate;
+            }
+
+            dir = dir.Parent;
+        }
+
+        throw new FileNotFoundException("找不到 wwwroot/index.html");
+    }
 }
