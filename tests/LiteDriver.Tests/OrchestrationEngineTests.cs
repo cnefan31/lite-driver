@@ -254,4 +254,81 @@ public sealed class OrchestrationEngineTests
 
     /// <summary>测试用文本载荷。</summary>
     public sealed record TextPayload(string Text);
+
+    [Fact]
+    public async Task Should_PassNodeKindSettingsIntoSession()
+    {
+        // 前端为协议种类声明的参数必须真正下发到 Session。
+        // 此前编译器从不生成 KindSettings，配了也不生效——声明与实现脱节。
+        var engine = new OrchestrationEngine(
+            [
+                new ProtocolRegistration(
+                    "length-prefix", "长度前缀", "可配",
+                    [
+                        new ProtocolField(LengthPrefixKind.PrefixBytesKey, "前缀字节数", "2", "2", "1|2|4"),
+                        new ProtocolField(LengthPrefixKind.BigEndianKey, "大端", "true", "true", "true/false")
+                    ],
+                    static ctx => new LengthPrefixKind(ctx),
+                    LengthPrefixKind.ValidateSettings)
+            ],
+            codecs: [new CodecRegistration("text", "文本", "UTF-8 文本", static ctx => new PassThroughTextCodec(ctx))],
+            sinks: [new ComponentRegistration("queue", "队列", "内存队列")]);
+
+        await using var _ = engine;
+
+        var graph = GraphFor(0);
+        // 图里配成 4 字节小端。
+        foreach (var node in graph.Nodes.Where(n => n.NodeType == "server"))
+        {
+            node.Settings[LengthPrefixKind.PrefixBytesKey] = "4";
+            node.Settings[LengthPrefixKind.BigEndianKey] = "false";
+        }
+
+        var report = await engine.ApplyAsync(graph);
+        Assert.True(report.Ok, string.Join("；", report.Issues.Select(i => i.Message)));
+
+        // 导出的会话配置里必须带上这两个参数。
+        var document = engine.ExportDocument("k");
+        var descriptor = Assert.Single(document.Sessions!);
+        Assert.NotNull(descriptor.KindSettings);
+        Assert.Equal(4, descriptor.KindSettings!.Value.GetProperty("prefixBytes").GetInt32());
+        Assert.False(descriptor.KindSettings!.Value.GetProperty("bigEndian").GetBoolean());
+    }
+
+    [Fact]
+    public async Task Should_OmitKindSettingsWhenKindDeclaresNoFields()
+    {
+        // 种类无参数时不下发空对象，避免把无关设置混进去。
+        await using var engine = NewEngine();
+
+        var report = await engine.ApplyAsync(GraphFor(0));
+        Assert.True(report.Ok);
+
+        var descriptor = Assert.Single(engine.ExportDocument("n").Sessions!);
+        Assert.Null(descriptor.KindSettings);
+    }
+
+    [Fact]
+    public async Task Should_NotTreatCommonNodeSettingsAsKindSettings()
+    {
+        // kindId / endpoints 这类通用设置不能被当成协议私有参数下发。
+        await using var engine = new OrchestrationEngine(
+            [
+                new ProtocolRegistration(
+                    "length-prefix", "长度前缀", "可配",
+                    [new ProtocolField(LengthPrefixKind.PrefixBytesKey, "前缀字节数", "2", "2", "1|2|4")],
+                    static ctx => new LengthPrefixKind(ctx),
+                    LengthPrefixKind.ValidateSettings)
+            ],
+            codecs: [new CodecRegistration("text", "文本", "UTF-8 文本", static ctx => new PassThroughTextCodec(ctx))],
+            sinks: [new ComponentRegistration("queue", "队列", "内存队列")]);
+
+        var graph = GraphFor(0);
+        var report = await engine.ApplyAsync(graph);
+        Assert.True(report.Ok);
+
+        var descriptor = Assert.Single(engine.ExportDocument("c").Sessions!);
+        // 图上没填 prefixBytes，就不该生成 KindSettings。
+        Assert.Null(descriptor.KindSettings);
+    }
 }

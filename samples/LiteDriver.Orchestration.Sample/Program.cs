@@ -124,31 +124,58 @@ public static class Program
             static ctx => new TextCodec(ctx))
     ];
 
-    /// <summary>注册给编排页面使用的协议种类。</summary>
+    /// <summary>
+    /// 注册给编排页面使用的协议种类。
+    /// <para>
+    /// 前三个直接复用库内置实现（<see cref="LengthPrefixKind"/>、
+    /// <see cref="TerminatorKind"/>、<see cref="FixedLengthKind"/>），
+    /// 它们的参数键与库中一致，前端配置会经 <c>KindSettings</c> 真正下发。
+    /// 样例不再重复实现同一套协议——那只会让用户以为要抄这些代码。
+    /// </para>
+    /// <para>
+    /// 只有「带握手与心跳的行协议」保留为本样例的自定义扩展示范，
+    /// 因为库内置的 <see cref="TerminatorKind"/> 不包含会话初始化与心跳。
+    /// </para>
+    /// </summary>
     private static List<ProtocolRegistration> BuildProtocols() =>
     [
         new ProtocolRegistration(
             "length-prefix",
-            "长度前缀（2 字节大端）",
-            "帧 = 2 字节大端长度 + 载荷。最常见的工业私有协议形态。",
-            [],
+            "长度前缀",
+            "帧 = N 字节长度前缀 + 载荷。前缀字节数、大小端、是否含头都可配。",
+            [
+                new ProtocolField(LengthPrefixKind.PrefixBytesKey, "前缀字节数", "2", "2", "只支持 1、2、4"),
+                new ProtocolField(LengthPrefixKind.BigEndianKey, "大端", "true", "true", "true/false"),
+                new ProtocolField(LengthPrefixKind.LengthIncludesHeaderKey, "前缀含自身", "false", "false", "true/false")
+            ],
             static ctx => new LengthPrefixKind(ctx),
-            null),
+            LengthPrefixKind.ValidateSettings),
 
         new ProtocolRegistration(
             "line-terminator",
-            "终止符（\\n）",
-            "帧 = 载荷 + \\n，带 HELLO/OK 握手与 PING/PONG 心跳。",
-            [],
+            "终止符",
+            "帧 = 载荷 + 终止符。终止符用十六进制配置，可选择是否把终止符一并交付。",
+            [
+                new ProtocolField(TerminatorKind.TerminatorKey, "终止符", "0d0a", "0d0a", "十六进制，1..8 字节"),
+                new ProtocolField(TerminatorKind.IncludeTerminatorKey, "交付含终止符", "false", "false", "true/false")
+            ],
+            static ctx => new TerminatorKind(ctx),
+            TerminatorKind.ValidateSettings),
+
+        new ProtocolRegistration(
+            "line-handshake",
+            "行协议（握手+心跳）",
+            "帧 = 载荷 + \\n；客户端连上后发 HELLO 等 OK，并定时 PING/PONG。演示 ISessionInitializer 与 IHeartbeatPolicy 的接法。",
+            [new ProtocolField("terminator", "终止符", "0a", "0a", "十六进制，默认 \\n")],
             static ctx => new LineKind(ctx),
             null),
 
         new ProtocolRegistration(
             "fixed-length",
-            "固定长度（16 字节）",
-            "每帧固定 16 字节，不足补空格。",
-            [new ProtocolField("frameLength", "帧长度", "16", "16", "固定帧字节数（示例实现固定 16）")],
-            static ctx => new FixedKind(ctx),
+            "固定长度",
+            "每帧固定 N 字节，不足补空格。帧长度可配。",
+            [new ProtocolField(FixedLengthKind.FrameLengthKey, "帧长度", "16", "16", "固定帧字节数")],
+            static ctx => new FixedLengthKind(ctx),
             null),
 
         new ProtocolRegistration(
@@ -162,35 +189,6 @@ public static class Program
             static ctx => new DelimitedKind(ctx),
             DelimitedKind.ValidateSettings)
     ];
-}
-
-/// <summary>长度前缀协议：2 字节大端长度 + 载荷。</summary>
-public sealed class LengthPrefixKind : IDeviceKind
-{
-    private readonly int _maxFrameSize;
-
-    public LengthPrefixKind(in ProtocolContext context) => _maxFrameSize = context.Limits.MaxFrameSize;
-
-    public IProtocolStack CreateProtocol(in ProtocolContext context) => new LengthPrefixProtocol(_maxFrameSize);
-}
-
-/// <summary>长度前缀协议栈。</summary>
-public sealed class LengthPrefixProtocol : IProtocolStack
-{
-    private readonly LengthPrefixFrameEncoder _encoder = new(2, bigEndian: true, lengthIncludesHeader: false);
-
-    public LengthPrefixProtocol(int maxFrameSize) =>
-        Decoder = new LengthPrefixFrameDecoder(2, bigEndian: true, lengthIncludesHeader: false, maxFrameSize);
-
-    public IFrameDecoder Decoder { get; }
-
-    public IFrameEncoder Encoder => _encoder;
-
-    public ISessionInitializer? Initializer => null;
-
-    public IHeartbeatPolicy? Heartbeat => null;
-
-    public IResponsePolicy Response { get; } = new NextFrameResponsePolicy();
 }
 
 /// <summary>行协议：\n 分隔，带握手与心跳。</summary>
@@ -257,49 +255,6 @@ public sealed class LineHeartbeat : IHeartbeatPolicy
     }
 
     public bool IsProbeResponse(ReadOnlySpan<byte> frame) => frame.SequenceEqual("PONG"u8);
-}
-
-/// <summary>固定 16 字节协议。</summary>
-public sealed class FixedKind : IDeviceKind
-{
-    private readonly int _maxFrameSize;
-
-    public FixedKind(in ProtocolContext context) => _maxFrameSize = context.Limits.MaxFrameSize;
-
-    public IProtocolStack CreateProtocol(in ProtocolContext context) => new FixedProtocol(_maxFrameSize);
-}
-
-/// <summary>固定长度协议栈。</summary>
-public sealed class FixedProtocol : IProtocolStack
-{
-    private const int FrameLength = 16;
-
-    public FixedProtocol(int maxFrameSize) =>
-        Decoder = new FixedLengthFrameDecoder(FrameLength, Math.Max(maxFrameSize, FrameLength));
-
-    public IFrameDecoder Decoder { get; }
-
-    public IFrameEncoder Encoder { get; } = new FixedPaddedEncoder();
-
-    public ISessionInitializer? Initializer => null;
-
-    public IHeartbeatPolicy? Heartbeat => null;
-
-    public IResponsePolicy Response { get; } = new NextFrameResponsePolicy();
-}
-
-/// <summary>补齐到固定长度的编码器。</summary>
-public sealed class FixedPaddedEncoder : IFrameEncoder
-{
-    public void Encode(ReadOnlySpan<byte> payload, System.Buffers.IBufferWriter<byte> writer)
-    {
-        const int length = 16;
-        var span = writer.GetSpan(length);
-        var frame = span[..length];
-        frame.Fill((byte)' ');
-        payload[..Math.Min(payload.Length, length)].CopyTo(frame);
-        writer.Advance(length);
-    }
 }
 
 /// <summary>示例编解码器：长度前缀帧的载荷按 UTF-8 解码，并支持从纯文本构造消息。</summary>

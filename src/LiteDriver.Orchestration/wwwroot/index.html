@@ -1364,6 +1364,29 @@ function renderProps(){
     }
   }
 
+  // 设备节点：按所选协议种类渲染它自己的参数。
+  // 这些键会随 apply 一起下发给 Session 的 KindSettings，配了才真正生效。
+  if(n.nodeType === 'client' || n.nodeType === 'server'){
+    const kindId = n.settings['kindId'] || '';
+    const proto = (state.protocols || []).find(p => p.kindId === kindId);
+    if(proto && proto.fields && proto.fields.length){
+      html += `<div class="field" style="margin-top:2px">
+        <label style="color:#9aa4b2">${esc(proto.displayName)} 参数</label>
+        <div class="hint" style="margin-bottom:6px">${esc(proto.description || '')}</div>
+      </div>`;
+      for(const f of proto.fields){
+        const v = (n.settings[f.key] !== undefined && n.settings[f.key] !== '')
+          ? n.settings[f.key]
+          : (f.defaultValue ?? '');
+        html += `<div class="field"><label>${esc(f.label)}</label>
+          <input id="p-${esc(f.key)}" value="${esc(v)}" placeholder="${esc(f.placeholder||'')}">
+          ${f.help?`<div class="hint">${esc(f.help)}</div>`:''}</div>`;
+      }
+    } else if(kindId){
+      html += `<div class="hint" style="margin:4px 0 8px">该协议没有可配置参数</div>`;
+    }
+  }
+
   // 处理器：模拟一次处理，按结果沿对应输出路由（验证闭环）
   if(n.nodeType === 'handler'){
     html += `<div class="tx-box">
@@ -1405,9 +1428,26 @@ function renderProps(){
         renderProps();
         return;
       }
+      // 换协议后参数区不同，需要重渲染属性面板
+      if(f.key === 'kindId'){
+        renderNodes();
+        renderProps();
+        return;
+      }
       renderNodes();
     }, (f.kind==='Select'||f.kind==='Bool') ? 'change' : 'input');
   }
+  // 协议种类的私有参数：写入节点 settings，apply 时会下发给 Session 的 KindSettings。
+  if(n.nodeType === 'client' || n.nodeType === 'server'){
+    const proto = (state.protocols || []).find(p => p.kindId === (n.settings['kindId'] || ''));
+    for(const f of (proto && proto.fields ? proto.fields : [])){
+      bind(f.key, ev => {
+        n.settings[f.key] = ev.target.value;
+        state.errIds.delete(n.id);
+      });
+    }
+  }
+
   const procBtn = $('p-procrun');
   if(procBtn){
     procBtn.onclick = async () => {
@@ -1718,6 +1758,8 @@ async function loadInitial(){
 (async () => {
   await loadNodeTypes();
   try{ state.registry = await api('/api/registry'); }catch(e){ state.registry = null; }
+  // 协议种类的私有参数声明：设备节点选中某个 kind 后要据此渲染参数输入框。
+  try{ state.protocols = await api('/api/protocols'); }catch(e){ state.protocols = []; }
   await loadInitial();
   await refresh();
   setInterval(refresh, 1800);

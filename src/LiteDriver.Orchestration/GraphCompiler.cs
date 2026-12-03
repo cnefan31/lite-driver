@@ -14,11 +14,22 @@ namespace LiteDriver.Orchestration;
 public static class GraphCompiler
 {
     /// <summary>编译编排图。</summary>
+    /// <param name="graph">要编译的编排图。</param>
+    /// <param name="knownKinds">宿主已注册的协议种类 id 集合。</param>
+    /// <param name="nodeTypes">节点类型目录，缺省用内置八种。</param>
+    /// <param name="catalogView">供节点自定义校验使用的目录视图。</param>
+    /// <param name="kindFields">
+    /// 各协议种类的参数键（来自注册时的 <c>ProtocolField</c> 声明）。
+    /// 编译时据此把节点上对应的设置项提取成 <c>KindSettings</c>，
+    /// 否则前端配了参数也传不到 Session——声明与实现就脱节了。
+    /// </param>
+    /// <returns>编译结果：是否通过、会话描述、问题列表与拓扑。</returns>
     public static CompileResult Compile(
         OrchestrationGraph graph,
         IReadOnlyCollection<string> knownKinds,
         NodeTypeCatalog? nodeTypes = null,
-        INodeTypeCatalogView? catalogView = null)
+        INodeTypeCatalogView? catalogView = null,
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? kindFields = null)
     {
         ArgumentNullException.ThrowIfNull(graph);
         ArgumentNullException.ThrowIfNull(knownKinds);
@@ -242,7 +253,7 @@ public static class GraphCompiler
         }
 
         // ---- 4) 生成 Session 描述与拓扑 ----
-        return BuildConfig(graph, types, knownKinds, effectiveEdges, issues);
+        return BuildConfig(graph, types, knownKinds, effectiveEdges, issues, kindFields);
     }
 
     /// <summary>默认节点类型目录（八个内置类型，其中 placeholder 仅作布局代理）。</summary>
@@ -255,6 +266,66 @@ public static class GraphCompiler
         .Register(new BuiltInNodeTypes.HandlerType())
         .Register(new BuiltInNodeTypes.SinkType())
         .Register(new BuiltInNodeTypes.PlaceholderType());
+
+    /// <summary>
+    /// 按协议种类的参数声明，从节点设置里提取该种类的私有参数。
+    /// <para>
+    /// 返回 <c>null</c> 表示该种类没有声明参数，或节点一个都没填——此时不下发
+    /// <c>KindSettings</c>，由种类自身用默认值。
+    /// </para>
+    /// 只提取声明过的键，避免把 <c>kindId</c>、<c>endpoints</c> 这类通用设置误当成协议参数。
+    /// </summary>
+    private static JsonElement? ExtractKindSettings(
+        GraphNode node,
+        string kindId,
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? kindFields)
+    {
+        if (kindFields is null || !kindFields.TryGetValue(kindId, out var keys) || keys.Count == 0)
+        {
+            return null;
+        }
+
+        var buffer = new System.Buffers.ArrayBufferWriter<byte>();
+        using (var writer = new Utf8JsonWriter(buffer))
+        {
+            writer.WriteStartObject();
+            var any = false;
+            foreach (var key in keys)
+            {
+                if (!node.Settings.TryGetValue(key, out var value) || string.IsNullOrWhiteSpace(value))
+                {
+                    continue;
+                }
+
+                // 统一按「数字能解析就写数字、true/false 写布尔、其余写字符串」下发给种类，
+                // 这样 KindSettingsReader 的 GetInt/GetBool 都能直接读到。
+                if (int.TryParse(value, System.Globalization.NumberStyles.Integer,
+                        System.Globalization.CultureInfo.InvariantCulture, out var asInt))
+                {
+                    writer.WriteNumber(key, asInt);
+                }
+                else if (bool.TryParse(value, out var asBool))
+                {
+                    writer.WriteBoolean(key, asBool);
+                }
+                else
+                {
+                    writer.WriteString(key, value);
+                }
+
+                any = true;
+            }
+
+            writer.WriteEndObject();
+            if (!any)
+            {
+                return null;
+            }
+        }
+
+        using var document = JsonDocument.Parse(buffer.WrittenMemory);
+        return document.RootElement.Clone();
+    }
 
     /// <summary>检查每条链路的必连端口是否都有连线。</summary>
     private static void CheckRequiredPorts(
@@ -375,7 +446,8 @@ public static class GraphCompiler
         NodeTypeCatalog types,
         IReadOnlyCollection<string> knownKinds,
         IReadOnlyList<GraphEdge> edges,
-        List<CompileIssue> issues)
+        List<CompileIssue> issues,
+        IReadOnlyDictionary<string, IReadOnlyList<string>>? kindFields)
     {
         // 每个 client / server 节点编译成一个独立的 Session（对应一台设备）。
         // 编排层不再产出「设备数组 + 监听数组」，因为 Session 自己持有它的通道。
@@ -426,6 +498,8 @@ public static class GraphCompiler
                         SessionId = sessionId,
                         KindId = kindId,
                         CodecId = codecId.Length == 0 ? null : codecId,
+                        // 协议私有参数必须真正下发，否则前端配了也不生效。
+                        KindSettings = ExtractKindSettings(node, kindId, kindFields),
                         Heartbeat = new HeartbeatOptions { Enabled = node.GetBool("heartbeatEnabled") },
                         Channels =
                         [
@@ -474,6 +548,8 @@ public static class GraphCompiler
                         SessionId = sessionId,
                         KindId = kindId,
                         CodecId = codecId.Length == 0 ? null : codecId,
+                        // 协议私有参数必须真正下发，否则前端配了也不生效。
+                        KindSettings = ExtractKindSettings(node, kindId, kindFields),
                         Heartbeat = new HeartbeatOptions { Enabled = node.GetBool("heartbeatEnabled") },
                         Channels =
                         [

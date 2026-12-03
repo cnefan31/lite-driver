@@ -37,6 +37,9 @@ public sealed class OrchestrationEngine : IAsyncDisposable, INodeTypeCatalogView
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly List<ProtocolRegistration> _protocols;
     private readonly IReadOnlyDictionary<string, ProtocolRegistration> _protocolMap;
+
+    /// <summary>各协议种类的参数键，供编译器提取 <c>KindSettings</c>。</summary>
+    private readonly IReadOnlyDictionary<string, IReadOnlyList<string>> _kindFields;
     private readonly ConcurrentQueue<EventEntry> _events = new();
     private readonly OrchestrationObserver _observer;
     private readonly NodeTypeCatalog _nodeTypes;
@@ -78,6 +81,10 @@ public sealed class OrchestrationEngine : IAsyncDisposable, INodeTypeCatalogView
         ArgumentNullException.ThrowIfNull(protocols);
         _protocols = [.. protocols];
         _protocolMap = _protocols.ToDictionary(p => p.KindId, StringComparer.Ordinal);
+        _kindFields = _protocols.ToDictionary(
+            p => p.KindId,
+            p => (IReadOnlyList<string>)[.. p.Fields.Select(f => f.Key)],
+            StringComparer.Ordinal);
         _codecs = codecs is null ? [] : [.. codecs];
         _transforms = transforms is null ? [] : [.. transforms];
         _handlers = handlers is null ? [] : [.. handlers];
@@ -127,7 +134,7 @@ public sealed class OrchestrationEngine : IAsyncDisposable, INodeTypeCatalogView
         await _gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            var compiled = GraphCompiler.Compile(graph, [.. _protocolMap.Keys]);
+            var compiled = GraphCompiler.Compile(graph, [.. _protocolMap.Keys], kindFields: _kindFields);
             if (!compiled.Ok || compiled.Sessions is null)
             {
                 _lastError = "编排图校验未通过";
@@ -321,7 +328,7 @@ public sealed class OrchestrationEngine : IAsyncDisposable, INodeTypeCatalogView
 
     /// <summary>读取编译预览：不应用，只返回编译问题，供前端「校验」按钮使用。</summary>
     public CompileResult Validate(OrchestrationGraph graph) =>
-        GraphCompiler.Compile(graph, [.. _protocolMap.Keys], _nodeTypes, this);
+        GraphCompiler.Compile(graph, [.. _protocolMap.Keys], _nodeTypes, this, _kindFields);
 
     /// <summary>
     /// 把当前生效配置的签名按「已回写端口」重算一遍。
