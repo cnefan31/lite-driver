@@ -273,6 +273,8 @@
     <div class="palette" id="palette"></div>
     <div class="side-title">操作</div>
     <div class="palette">
+      <button class="ghost" id="btnUndo" style="width:100%;margin-bottom:6px">撤销 (Ctrl+Z)</button>
+      <button class="ghost" id="btnRedo" style="width:100%;margin-bottom:6px">重做 (Ctrl+Shift+Z)</button>
       <button class="ghost" id="btnClear" style="width:100%">清空画布</button>
     </div>
   </aside>
@@ -930,6 +932,7 @@ wrap.addEventListener('drop', ev => {
 function addNode(type, x, y){
   const t = state.typeMap[type];
   if(!t) return;
+  snapshot();
   const settings = {};
   for(const f of t.fields){
     if(f.defaultValue != null) settings[f.key] = f.defaultValue;
@@ -968,6 +971,7 @@ function addNode(type, x, y){
 function duplicateNode(id){
   const src = nodeById(id);
   if(!src) return;
+  snapshot();
   const t = typeOf(src.nodeType);
   const copy = {
     id: uid(src.nodeType),
@@ -985,6 +989,44 @@ function duplicateNode(id){
 
 /* 拖动 / 选中 / 连线 */
 let drag = null;
+
+/* 撤销/重做：只快照图本身（节点与连线），不动视图与选中态。
+   在任何会改变图的交互开始前调用 snapshot()，保证误操作可恢复。 */
+const history = { past: [], future: [], limit: 80 };
+function snapshot(){
+  try{
+    history.past.push(JSON.stringify({ nodes: state.nodes, edges: state.edges }));
+    if(history.past.length > history.limit) history.past.shift();
+    history.future.length = 0;
+    syncHistoryButtons();
+  }catch(e){ /* 快照失败不影响编辑 */ }
+}
+function restoreHistory(json){
+  const data = JSON.parse(json);
+  state.nodes = data.nodes;
+  state.edges = data.edges;
+  state.selected = null;
+  renderNodes(); renderProps();
+}
+function undo(){
+  if(!history.past.length){ setMsg('没有可撤销的操作'); return; }
+  history.future.push(JSON.stringify({ nodes: state.nodes, edges: state.edges }));
+  restoreHistory(history.past.pop());
+  syncHistoryButtons();
+  setMsg('已撤销');
+}
+function redo(){
+  if(!history.future.length){ setMsg('没有可重做的操作'); return; }
+  history.past.push(JSON.stringify({ nodes: state.nodes, edges: state.edges }));
+  restoreHistory(history.future.pop());
+  syncHistoryButtons();
+  setMsg('已重做');
+}
+function syncHistoryButtons(){
+  const u=document.getElementById('btnUndo'), r=document.getElementById('btnRedo');
+  if(u) u.disabled = history.past.length === 0;
+  if(r) r.disabled = history.future.length === 0;
+}
 
 wrap.addEventListener('pointerdown', ev => {
   // 空白处按下：开始平移画布（节点与端口的事件由 canvas 处理，不在此处理）
@@ -1006,6 +1048,7 @@ canvas.addEventListener('pointerdown', ev => {
   const portEl = ev.target.closest('.port');
   if(portEl){
     ev.preventDefault(); ev.stopPropagation();
+    snapshot();
 
     // 双向拖线：从输出端口拖向输入端口，或从输入端口反向拖向输出端口。
     // 业界编辑器（litegraph / React Flow）均支持反向拖，避免用户必须记住起拖方向。
@@ -1030,6 +1073,7 @@ canvas.addEventListener('pointerdown', ev => {
 
   const nodeEl = ev.target.closest('.node');
   if(nodeEl){
+    snapshot();
     const id = nodeEl.dataset.id;
     state.selected = id;
     renderProps();
@@ -1084,6 +1128,16 @@ window.addEventListener('keydown', e => {
   // 输入框内不拦截按键，避免误删
   const t = e.target;
   if(t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT')) return;
+
+  // Ctrl/Cmd+Z 撤销，Ctrl/Cmd+Shift+Z 或 Ctrl+Y 重做
+  if((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z'){
+    e.preventDefault();
+    if(e.shiftKey) redo(); else undo();
+    return;
+  }
+  if((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y'){
+    e.preventDefault(); redo(); return;
+  }
 
   if(e.key === 'Escape'){
     if(state.linking){
@@ -1215,6 +1269,7 @@ async function tryConnect(link, toNode, toPort){
   }
 
   // 一个输入端口只接一条线
+  // 连线已在端口按下时快照，这里不再重复
   state.edges = state.edges.filter(e => !(e.to === dstNode && e.toPort === dstPort));
   state.edges.push({ id: uid('e'), from: srcNode, fromPort: srcPort, to: dstNode, toPort: dstPort });
   renderNodes();
@@ -1224,6 +1279,7 @@ async function tryConnect(link, toNode, toPort){
 /** 删除连线：左键点击或右键都可以，且不再弹确认（连线可重连，误删成本低）。 */
 function removeEdge(id){
   const before = state.edges.length;
+  snapshot();
   state.edges = state.edges.filter(e => e.id !== id);
   if(state.edges.length !== before){
     renderNodes();
@@ -1516,6 +1572,7 @@ function renderProps(){
 }
 
 function deleteNode(id){
+  snapshot();
   state.nodes = state.nodes.filter(n => n.id !== id);
   state.edges = state.edges.filter(e => e.from !== id && e.to !== id);
   if(state.selected === id) state.selected = null;
@@ -1544,6 +1601,9 @@ function applyIssues(issues){
 }
 
 if($('zoomIn')) $('zoomIn').onclick = () => { const r = wrap.getBoundingClientRect(); zoomAt(r.left + r.width/2, r.top + r.height/2, 1.2); };
+if($('btnUndo')) $('btnUndo').onclick = undo;
+if($('btnRedo')) $('btnRedo').onclick = redo;
+syncHistoryButtons();
 if($('zoomOut')) $('zoomOut').onclick = () => { const r = wrap.getBoundingClientRect(); zoomAt(r.left + r.width/2, r.top + r.height/2, 1/1.2); };
 if($('zoomFit')) $('zoomFit').onclick = () => { fitView(); setMsg('已适应画布'); };
 if($('zoomReset')) $('zoomReset').onclick = () => { state.view = {x:0,y:0,zoom:1}; applyView(); drawWires(); setMsg('视图已重置'); };
@@ -1639,6 +1699,7 @@ $('fileImport').onchange = async e => {
     // 用导入的图替换画布，再刷新状态。
     const doc = JSON.parse(text);
     if(doc.graph){
+      snapshot();
       state.nodes = (doc.graph.nodes || []).map(n => ({...n, settings: {...(n.settings||{})}}));
       state.edges = (doc.graph.edges || []).map(edge => ({...edge}));
       state.selected = null;
@@ -1657,6 +1718,7 @@ $('btnEvents').onclick = () => $('drawer').classList.toggle('open');
 $('drawerClose').onclick = () => $('drawer').classList.remove('open');
 $('btnClear').onclick = () => {
   if(!confirm('清空画布？（不会立即影响运行中的服务，需再点应用）')) return;
+  snapshot();
   state.nodes = []; state.edges = []; state.selected = null;
   renderNodes(); renderProps(); setMsg('画布已清空');
 };
@@ -1712,6 +1774,8 @@ function defaultSettings(typeId){
 }
 
 async function loadInitial(){
+  // 初始图一律来自后端（由宿主读取配置文件），前端不再硬编码示例节点。
+  // 这样「页面看到的」与「配置文件里的」始终一致。
   try{
     const g = await api('/api/graph');
     if(g && g.nodes && g.nodes.length){
@@ -1720,45 +1784,15 @@ async function loadInitial(){
       state.seq = state.nodes.length + 1;
       state.selected = null;
       renderNodes(); renderProps();
-      setMsg('已载入已保存的编排图（rev ' + g.revision + '）');
+      setMsg('已载入配置中的编排图（rev ' + g.revision + '）');
       return;
     }
-  }catch(e){ /* 首次为空 */ }
-
-  // 示例：每个设备节点自带协议与编解码器，连线只表达数据流
-  const hasClient = !!state.typeMap['client'];
-  if(!hasClient) return;
-
-  const mk = (type, label, x, y) => ({ id: uid(type), nodeType: type, label, x, y,
-    settings: defaultSettings(type) });
-
-  const c = mk('client', '客户端', 40, 40);
-  const dec = mk('decoder', '解码器', 300, 40);
-  const h = mk('handler', '处理器', 560, 40);
-  const enc = mk('encoder', '编码器', 820, 40);
-  const sNode = mk('server', '服务端', 40, 330);
-  const dec2 = mk('decoder', '解码器2', 300, 330);
-  const sink = mk('sink', '出口', 560, 330);
-  // 占位节点：仅用于撑开走线空间，不被编译、不参与数据流
-  const ph = mk('placeholder', '占位', 850, 330);
-  // 占位节点只是端口代理，必须绑定到某个真实节点的端口才有意义；
-  // 否则校验会报「未绑定节点」，开箱示例直接不可用。
-  ph.settings['targetNode'] = sink.id;
-  ph.settings['targetPort'] = 'in';
-
-  state.nodes = [c, dec, h, enc, sNode, dec2, sink, ph];
-  state.edges = [
-    // 上行：设备原始帧 → 解码器 → 处理器
-    { id: uid('e'), from: c.id, fromPort:'out', to: dec.id, toPort:'in' },
-    { id: uid('e'), from: dec.id, fromPort:'out', to: h.id, toPort:'in' },
-    { id: uid('e'), from: sNode.id, fromPort:'out', to: dec2.id, toPort:'in' },
-    { id: uid('e'), from: dec2.id, fromPort:'out', to: sink.id, toPort:'in' },
-    // 下行：处理结果 → 编码器 → 设备 tx（与上行完全解耦）
-    { id: uid('e'), from: h.id, fromPort:'ok', to: enc.id, toPort:'in' },
-    { id: uid('e'), from: enc.id, fromPort:'out', to: c.id, toPort:'tx' }
-  ];
-  renderNodes(); renderProps();
-  setMsg('已载入示例：上行经解码器、下行经编码器，两条链路互不耦合');
+    state.nodes = []; state.edges = [];
+    renderNodes(); renderProps();
+    setMsg('当前没有编排图，请从左侧拖入节点或导入配置文件');
+  }catch(e){
+    setMsg('加载编排图失败：' + e.message, 'bad');
+  }
 }
 
 (async () => {

@@ -15,4 +15,8 @@
     <ProjectReference Include="../../src/LiteDriver.Orchestration/LiteDriver.Orchestration.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <None Include="config/default.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
 </Project>

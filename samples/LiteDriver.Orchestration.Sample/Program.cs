@@ -106,51 +106,59 @@ public static class Program
             stop.TrySetResult(true);
         };
 
-        // 支持通过命令行灌入一份初始配置，便于自动化验证与「导出即用」。
-        // 同时接受导出的文档格式与裸图；空图视为失败，避免静默启动成空编排。
-        var graphFile = GetArg(args, "--graph");
-        if (graphFile is not null)
+        // 初始化配置一律来自文件，不在代码里硬编码节点。
+        // 默认读内置配置；--graph 可指向外部文件覆盖。两者走同一套加载与校验。
+        var configFile = GetArg(args, "--graph") ?? DefaultConfigPath();
+        if (!File.Exists(configFile))
         {
-            if (!File.Exists(graphFile))
-            {
-                Console.Error.WriteLine($"配置文件不存在：{graphFile}");
-                return 2;
-            }
-
-            OrchestrationDocument document;
-            try
-            {
-                document = await OrchestrationDocument.LoadAsync(graphFile).ConfigureAwait(false);
-            }
-            catch (JsonException ex)
-            {
-                Console.Error.WriteLine($"配置文件解析失败：{ex.Message}");
-                return 2;
-            }
-
-            if (document.Graph.Nodes.Count == 0)
-            {
-                Console.Error.WriteLine(
-                    $"配置文件 {graphFile} 不含任何节点，拒绝启动；请检查是否为正确的编排配置。");
-                return 2;
-            }
-
-            var report = await engine.ImportDocumentAsync(document).ConfigureAwait(false);
-            if (!report.Ok)
-            {
-                Console.Error.WriteLine(
-                    $"应用初始配置失败：{string.Join("；", report.Issues.Select(i => i.Message))}");
-                return 2;
-            }
-
-            Console.WriteLine(
-                $"已从 {graphFile} 应用初始配置：{document.Graph.Nodes.Count} 节点，rev={report.Revision}");
+            Console.Error.WriteLine($"配置文件不存在：{configFile}");
+            return 2;
         }
+
+        OrchestrationDocument document;
+        try
+        {
+            document = await OrchestrationDocument.LoadAsync(configFile).ConfigureAwait(false);
+        }
+        catch (JsonException ex)
+        {
+            Console.Error.WriteLine($"配置文件解析失败：{ex.Message}");
+            return 2;
+        }
+
+        if (document.Graph.Nodes.Count == 0)
+        {
+            Console.Error.WriteLine(
+                $"配置文件 {configFile} 不含任何节点，拒绝启动；请检查是否为正确的编排配置。");
+            return 2;
+        }
+
+        var applyReport = await engine.ImportDocumentAsync(document).ConfigureAwait(false);
+        if (!applyReport.Ok)
+        {
+            Console.Error.WriteLine(
+                $"应用初始配置失败：{string.Join("；", applyReport.Issues.Select(i => i.Message))}");
+            return 2;
+        }
+
+        Console.WriteLine(
+            $"已从 {configFile} 应用初始配置：{document.Graph.Nodes.Count} 节点，rev={applyReport.Revision}");
 
         await stop.Task.ConfigureAwait(false);
         await server.StopAsync().ConfigureAwait(false);
         Console.WriteLine("已停止。");
         return 0;
+    }
+
+    /// <summary>
+    /// 内置默认配置：优先用源码目录中的 config/default.json（便于直接编辑），
+    /// 发布后回落到程序输出目录下的 config/default.json。
+    /// </summary>
+    private static string DefaultConfigPath()
+    {
+        var relative = Path.Combine("config", "default.json");
+        var source = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../", relative));
+        return File.Exists(source) ? source : Path.Combine(AppContext.BaseDirectory, relative);
     }
 
     private static string? GetArg(string[] args, string name)

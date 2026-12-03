@@ -773,4 +773,39 @@ public sealed class OrchestrationEngineTests
         Assert.Contains("screenToWorld(ev.clientX, ev.clientY)", drop);
         Assert.DoesNotContain("ev.clientX - r.left", drop);
     }
+
+    [Fact]
+    public void Should_LoadInitialGraphFromConfigFileNotHardcodedCode()
+    {
+        // 样例初始化必须来自配置文件，而不是前端或 C# 里硬编码节点。
+        var html = File.ReadAllText(FindIndexHtml());
+        Assert.Contains("初始图一律来自后端", html);
+        // 前端不应再自己造示例节点。
+        Assert.DoesNotContain("const c = mk('client'", html);
+
+        var sampleDir = Path.Combine(
+            Path.GetDirectoryName(FindIndexHtml())!, "..", "..", "..", "samples",
+            "LiteDriver.Orchestration.Sample");
+        var config = Path.Combine(sampleDir, "config", "default.json");
+        Assert.True(File.Exists(config), "样例必须自带默认配置文件");
+
+        using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(config));
+        var nodes = doc.RootElement.GetProperty("graph").GetProperty("nodes");
+        Assert.True(nodes.GetArrayLength() > 0, "默认配置必须含节点");
+    }
+
+    [Fact]
+    public void Should_ProvideUndoRedoInEditor()
+    {
+        // 编辑器必须有撤销/重做，否则误删节点无法恢复。
+        var html = File.ReadAllText(FindIndexHtml());
+
+        Assert.Contains("id=\"btnUndo\"", html);
+        Assert.Contains("id=\"btnRedo\"", html);
+        Assert.Contains("function snapshot()", html);
+        Assert.Contains("function undo()", html);
+        Assert.Contains("function redo()", html);
+        // 输入框内不应拦截普通按键，但撤销快捷键要在画布交互区生效。
+        Assert.Contains("e.key.toLowerCase() === 'z'", html);
+    }
 }

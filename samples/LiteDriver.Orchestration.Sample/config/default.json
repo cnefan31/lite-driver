@@ -1,0 +1,145 @@
+{
+  "formatVersion": 1,
+  "name": "默认示例",
+  "graph": {
+    "revision": 0,
+    "nodes": [
+      {
+        "id": "client-1",
+        "nodeType": "client",
+        "label": "客户端",
+        "x": 40,
+        "y": 40,
+        "settings": {
+          "kindId": "length-prefix",
+          "endpoints": "127.0.0.1:502",
+          "retryInitialMs": "500",
+          "retryMaxMs": "30000",
+          "connectTimeoutMs": "3000"
+        }
+      },
+      {
+        "id": "decoder-1",
+        "nodeType": "decoder",
+        "label": "解码器",
+        "x": 380,
+        "y": 40,
+        "settings": {
+          "codecId": "text"
+        }
+      },
+      {
+        "id": "handler-1",
+        "nodeType": "handler",
+        "label": "处理器",
+        "x": 720,
+        "y": 40,
+        "settings": {
+          "handlerId": "echo",
+          "mode": "log"
+        }
+      },
+      {
+        "id": "encoder-1",
+        "nodeType": "encoder",
+        "label": "编码器",
+        "x": 1060,
+        "y": 40,
+        "settings": {
+          "codecId": "text"
+        }
+      },
+      {
+        "id": "server-1",
+        "nodeType": "server",
+        "label": "服务端",
+        "x": 40,
+        "y": 330,
+        "settings": {
+          "kindId": "length-prefix",
+          "host": "127.0.0.1",
+          "port": "0",
+          "sessionMode": "replace",
+          "maxSessions": "64"
+        }
+      },
+      {
+        "id": "decoder-2",
+        "nodeType": "decoder",
+        "label": "解码器2",
+        "x": 380,
+        "y": 330,
+        "settings": {
+          "codecId": "text"
+        }
+      },
+      {
+        "id": "sink-1",
+        "nodeType": "sink",
+        "label": "出口",
+        "x": 720,
+        "y": 330,
+        "settings": {
+          "sinkId": "queue",
+          "target": "demo"
+        }
+      },
+      {
+        "id": "placeholder-1",
+        "nodeType": "placeholder",
+        "label": "占位",
+        "x": 1060,
+        "y": 330,
+        "settings": {
+          "targetNode": "sink-1",
+          "targetPort": "in"
+        }
+      }
+    ],
+    "edges": [
+      {
+        "id": "e1",
+        "from": "client-1",
+        "fromPort": "out",
+        "to": "decoder-1",
+        "toPort": "in"
+      },
+      {
+        "id": "e2",
+        "from": "decoder-1",
+        "fromPort": "out",
+        "to": "handler-1",
+        "toPort": "in"
+      },
+      {
+        "id": "e3",
+        "from": "handler-1",
+        "fromPort": "ok",
+        "to": "encoder-1",
+        "toPort": "in"
+      },
+      {
+        "id": "e4",
+        "from": "encoder-1",
+        "fromPort": "out",
+        "to": "client-1",
+        "toPort": "tx"
+      },
+      {
+        "id": "e5",
+        "from": "server-1",
+        "fromPort": "out",
+        "to": "decoder-2",
+        "toPort": "in"
+      },
+      {
+        "id": "e6",
+        "from": "decoder-2",
+        "fromPort": "out",
+        "to": "sink-1",
+        "toPort": "in"
+      }
+    ]
+  },
+  "sessions": null
+}
