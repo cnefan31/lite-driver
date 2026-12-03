@@ -12,7 +12,7 @@
         "y": 40,
         "settings": {
           "kindId": "length-prefix",
-          "endpoints": "127.0.0.1:502",
+          "endpoints": "127.0.0.1:9900",
           "retryInitialMs": "500",
           "retryMaxMs": "30000",
           "connectTimeoutMs": "3000"
@@ -58,7 +58,7 @@
         "settings": {
           "kindId": "length-prefix",
           "host": "127.0.0.1",
-          "port": "0",
+          "port": "9900",
           "sessionMode": "replace",
           "maxSessions": "64"
         }

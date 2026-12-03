@@ -569,7 +569,24 @@ public sealed class OrchestrationEngine : IAsyncDisposable, INodeTypeCatalogView
                 return;
             }
 
-            // 3) 到设备节点：写回后结束。
+            // 3) 占位节点是端口代理：解析到它绑定的真实设备再写回。
+            //    否则链路在 placeholder 处静默断开，表现为有连线却不生效。
+            if (next.NodeType == "placeholder")
+            {
+                var boundId = next.Get("targetNode");
+                var bound = graph.Nodes.FirstOrDefault(n =>
+                    string.Equals(n.Id, boundId, StringComparison.Ordinal));
+                if (bound is null || bound.NodeType is not ("client" or "server"))
+                {
+                    return;
+                }
+
+                await ForwardToDeviceAsync(bound, payload, alreadyFramed: !isMessage && flowText.Length == 0, ct)
+                    .ConfigureAwait(false);
+                return;
+            }
+
+            // 4) 到设备节点：写回后结束。
             if (next.NodeType is "client" or "server")
             {
                 await ForwardToDeviceAsync(next, payload, alreadyFramed: !isMessage && flowText.Length == 0, ct)
@@ -869,6 +886,23 @@ public sealed class OrchestrationEngine : IAsyncDisposable, INodeTypeCatalogView
                 continue;
             }
 
+            // 占位节点是端口代理：它本身没有运行时语义，
+            // 必须解析到它绑定的真实节点/端口再继续，否则链路在这里静默断开，
+            // 表现为「输出 ok 未连接任何下游」——明明画布上连了线。
+            if (target.NodeType == "placeholder")
+            {
+                var boundId = target.Get("targetNode");
+                var boundPort = target.Get("targetPort");
+                var bound = graph.Nodes.FirstOrDefault(n => string.Equals(n.Id, boundId, StringComparison.Ordinal));
+                if (bound is null || bound.NodeType is not ("client" or "server"))
+                {
+                    continue;
+                }
+
+                results.Add(await SendAsync(bound.Id, message, ct).ConfigureAwait(false));
+                continue;
+            }
+
             if (target.NodeType is "client" or "server")
             {
                 results.Add(await SendAsync(target.Id, message, ct).ConfigureAwait(false));
@@ -1027,28 +1061,49 @@ public sealed class OrchestrationEngine : IAsyncDisposable, INodeTypeCatalogView
     /// </summary>
     private string? FindCodecForDevice(OrchestrationGraph graph, GraphNode device)
     {
-        // 设备 tx ← 某节点 out：该节点应是 codec（RawFrame 输出）
+        // 设备 tx ← 某节点 out。直接连到的应是 encoder；
+        // 也可能连到占位节点——它代理该设备的 tx 端口，此时 encoder 在占位的上游。
+        // 先找直接连到设备 tx 的节点；没有时再找绑定到该设备 tx 的占位节点。
         var edge = graph.Edges.FirstOrDefault(e =>
             string.Equals(e.To, device.Id, StringComparison.Ordinal) &&
             string.Equals(e.ToPort, "tx", StringComparison.Ordinal));
-        if (edge is null)
+
+        GraphNode? upstream;
+        if (edge is not null)
         {
-            return null;
+            upstream = graph.Nodes.FirstOrDefault(n => n.Id == edge.From);
+        }
+        else
+        {
+            // 占位节点通过 targetNode/targetPort 绑定设备端口，不是图边。
+            var proxy = graph.Nodes.FirstOrDefault(n =>
+                n.NodeType == "placeholder" &&
+                string.Equals(n.Get("targetNode"), device.Id, StringComparison.Ordinal) &&
+                string.Equals(n.Get("targetPort"), "tx", StringComparison.Ordinal));
+            if (proxy is null)
+            {
+                return null;
+            }
+
+            var proxyEdge = graph.Edges.FirstOrDefault(e =>
+                string.Equals(e.To, proxy.Id, StringComparison.Ordinal));
+            upstream = proxyEdge is null
+                ? null
+                : graph.Nodes.FirstOrDefault(n => n.Id == proxyEdge.From);
         }
 
-        var upstream = graph.Nodes.FirstOrDefault(n => n.Id == edge.From);
         if (upstream is null)
         {
             return null;
         }
 
-        if (upstream.NodeType != "encoder")
+        if (upstream.NodeType == "encoder")
         {
-            return null;
+            var codecId = upstream.Get("codecId").Trim();
+            return codecId.Length == 0 ? null : codecId;
         }
 
-        var codecId = upstream.Get("codecId").Trim();
-        return codecId.Length == 0 ? null : codecId;
+        return null;
     }
 
     /// <summary>

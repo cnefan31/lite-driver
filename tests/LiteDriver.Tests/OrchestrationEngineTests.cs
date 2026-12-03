@@ -833,4 +833,78 @@ public sealed class OrchestrationEngineTests
         Assert.Contains("未实际发出", html);
         Assert.Contains("routed ? 'ok' : 'bad'", html);
     }
+
+    [Fact]
+    public async Task Should_RouteThroughPlaceholderProxy()
+    {
+        // 占位节点代理设备的 tx 端口：处理器→编码器→占位 必须能路由到设备。
+        // 此前手动路由不认识 placeholder，报「输出 ok 未连接任何下游」。
+        await using var engine = FlowEngine(handler: new ComponentRegistration(
+            "passthrough", "放行", "测试",
+            Handler: static ctx => ValueTask.FromResult(FlowResult.Ok(ctx.Text))));
+
+        var graph = new OrchestrationGraph
+        {
+            Nodes =
+            [
+                new()
+                {
+                    Id = "src", NodeType = "server", Label = "入口",
+                    Settings = new Dictionary<string, string>(StringComparer.Ordinal)
+                    {
+                        ["kindId"] = "length-prefix", ["host"] = "127.0.0.1",
+                        ["port"] = "0", ["maxSessions"] = "4"
+                    }
+                },
+                new()
+                {
+                    Id = "dec", NodeType = "decoder", Label = "解码",
+                    Settings = new Dictionary<string, string>(StringComparer.Ordinal) { ["codecId"] = "text" }
+                },
+                new()
+                {
+                    Id = "h", NodeType = "handler", Label = "处理",
+                    Settings = new Dictionary<string, string>(StringComparer.Ordinal) { ["handlerId"] = "passthrough" }
+                },
+                new()
+                {
+                    Id = "enc", NodeType = "encoder", Label = "编码",
+                    Settings = new Dictionary<string, string>(StringComparer.Ordinal) { ["codecId"] = "text" }
+                },
+                new()
+                {
+                    Id = "proxy", NodeType = "placeholder", Label = "占位",
+                    Settings = new Dictionary<string, string>(StringComparer.Ordinal)
+                    {
+                        ["targetNode"] = "srv", ["targetPort"] = "tx"
+                    }
+                },
+                new()
+                {
+                    Id = "srv", NodeType = "server", Label = "服务端",
+                    Settings = new Dictionary<string, string>(StringComparer.Ordinal)
+                    {
+                        ["kindId"] = "length-prefix", ["host"] = "127.0.0.1",
+                        ["port"] = "0", ["maxSessions"] = "4"
+                    }
+                }
+            ],
+            Edges =
+            [
+                new() { Id = "es", From = "src", FromPort = "out", To = "dec", ToPort = "in" },
+                new() { Id = "e0", From = "dec", FromPort = "out", To = "h", ToPort = "in" },
+                new() { Id = "e1", From = "h", FromPort = "ok", To = "enc", ToPort = "in" },
+                new() { Id = "e2", From = "enc", FromPort = "out", To = "proxy", ToPort = "in" }
+            ]
+        };
+
+        var report = await engine.ApplyAsync(graph);
+        Assert.True(report.Ok, string.Join("；", report.Issues.Select(i => i.Message)));
+
+        // 手动路由必须解析占位，不再报「输出 ok 未连接任何下游」。
+        var results = await engine.ProcessTextAsync("h", "via-proxy");
+        Assert.NotEmpty(results);
+        Assert.DoesNotContain(results, r =>
+            r.Error?.Contains("未连接任何下游", StringComparison.Ordinal) == true);
+    }
 }

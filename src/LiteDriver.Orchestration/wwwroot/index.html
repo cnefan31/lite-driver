@@ -1008,19 +1008,23 @@ function restoreHistory(json){
   state.selected = null;
   renderNodes(); renderProps();
 }
-function undo(){
+async function undo(){
   if(!history.past.length){ setMsg('没有可撤销的操作'); return; }
   history.future.push(JSON.stringify({ nodes: state.nodes, edges: state.edges }));
   restoreHistory(history.past.pop());
   syncHistoryButtons();
-  setMsg('已撤销');
+  // 撤销后必须同步后端，否则前端有连线、后端是空图，
+  // 「执行并路由」会报「输出未连接任何下游」——看起来像第一次成功后面都失败。
+  const ok = await applyGraph(true);
+  if(ok) setMsg('已撤销，并同步到服务');
 }
-function redo(){
+async function redo(){
   if(!history.future.length){ setMsg('没有可重做的操作'); return; }
   history.past.push(JSON.stringify({ nodes: state.nodes, edges: state.edges }));
   restoreHistory(history.future.pop());
   syncHistoryButtons();
-  setMsg('已重做');
+  const ok = await applyGraph(true);
+  if(ok) setMsg('已重做，并同步到服务');
 }
 function syncHistoryButtons(){
   const u=document.getElementById('btnUndo'), r=document.getElementById('btnRedo');
@@ -1631,23 +1635,27 @@ $('btnValidate').onclick = async () => {
   }catch(e){ setMsg('校验异常：' + e.message, 'bad'); }
 };
 
-$('btnApply').onclick = async () => {
+/** 把当前前端图应用到后端；silent=true 时不弹 toast（撤销/重做自动同步用）。 */
+async function applyGraph(silent){
   const btn = $('btnApply');
-  btn.disabled = true; btn.textContent = '应用中…';
+  if(btn){ btn.disabled = true; btn.textContent = '应用中…'; }
   try{
     const r = await api('/api/apply', buildGraph());
     applyIssues(r.issues);
     if(r.ok){
       setMsg(`已应用 rev=${r.revision}（新增 ${r.added} / 更新 ${r.updated} / 删除 ${r.removed} / 未变 ${r.unchanged}）`, 'ok');
-      toast('已应用，无需重启服务', 'ok');
+      if(!silent) toast('已应用，无需重启服务', 'ok');
       await refresh();
-    } else {
-      setMsg('应用失败：' + r.issues.map(i=>i.message).join('；'), 'bad');
-      toast('应用失败', 'bad');
+      return true;
     }
-  }catch(e){ setMsg('应用异常：' + e.message, 'bad'); toast('应用异常', 'bad'); }
-  finally{ btn.disabled = false; btn.textContent = '保存并应用'; }
-};
+    setMsg('应用失败：' + r.issues.map(i=>i.message).join('；'), 'bad');
+    if(!silent) toast('应用失败', 'bad');
+    return false;
+  }catch(e){ setMsg('应用异常：' + e.message, 'bad'); if(!silent) toast('应用异常', 'bad'); return false; }
+  finally{ if(btn){ btn.disabled = false; btn.textContent = '保存并应用'; } }
+}
+
+$('btnApply').onclick = async () => { await applyGraph(false); };
 
 // 导出当前编排结果为配置文件：图与运行配置一起保存，可直接纳入版本库。
 $('btnExport').onclick = async () => {
