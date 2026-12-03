@@ -341,6 +341,10 @@ dotnet run --project samples/LiteDriver.Orchestration.Sample -- --port 8099
 **编排结果可保存成配置文件**：点「导出配置」得到 JSON（含画布与运行配置），
 可纳入版本库；「导入配置」选文件即恢复画布并应用。
 
+编排图遵守 Session 模型：客户端/服务端节点只是**通道方向**，填写同一个
+`所属设备 Session` 后会合并成一个含多通道的 Session（一台设备一个 Session）。
+一张图可含多台设备，一个进程可管理多张图。
+
 导出的文件可直接拿去部署——示例宿主内置 `--config`：
 
 ```bash

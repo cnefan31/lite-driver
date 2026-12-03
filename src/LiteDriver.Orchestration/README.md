@@ -333,17 +333,34 @@ await engine.ImportDocumentAsync("line-a.json");
 `/api/send` 与 `/api/process` 仍然保留，用于**主动**注入数据或单独演练处理器，
 与自动流转互不冲突。
 
-## 编排模型
+## 编排模型：图里的通道归属于 Session
 
-图是唯一事实来源：`Protocol` / `Client` / `Server` 三类节点 + 边。编译器把它翻译成一组 `SessionDescriptor`：
+编排图是唯一事实来源，但**图里的节点不是 Session**。Session 是运行时的设备实例，
+由若干个通道节点归并而来：
 
-- 一个 `Client` 节点 → 一个单通道 `SessionDescriptor`，通道方向 `Client`（端点、退避）
-- 一个 `Server` 节点 → 一个单通道 `SessionDescriptor`，通道方向 `Server`（监听地址、端口、连接上限）
+- `客户端` 节点：一条 `Client` 方向的通道（主动拨号，带端点与退避参数）
+- `服务端` 节点：一条 `Server` 方向的通道（监听接入，带地址、端口与连接上限）
+- 解码器 / 编码器 / 变换 / 处理器 / 出口：Session 内部的数据流节点，不单独生成 Session
+- 占位节点：端口代理，仅用于布局与端口转发
 
-引擎为每个设备节点维护一个独立 `Session`：应用时按描述签名比对，签名未变的保留，
-变化的按新描述重建，因此热应用不必重启后端服务。Session 之间互不影响。
-- 边 `Protocol → Client/Server` 决定该节点用哪套帧格式；**一个节点只能绑定一个协议**
-- 协议节点的 `Settings` 键值原样进入 `kindSettings`
+**归并规则**：在通道节点的属性面板填写 `所属设备 Session`（`sessionId`），
+填了同一个 Id 的客户端与服务端节点会合并成**一个 `SessionDescriptor`**，
+其 `Channels` 包含这几条通道，方向可 Client / Server 自由组合。
+留空时该节点的 Id 就是 SessionId，行为与"一节点一 Session"一致。
+
+```
+客户端(sessionId=dev-1) ─┐
+                        ├─► 一个 Session「dev-1」，内含两条通道
+服务端(sessionId=dev-1) ─┘
+```
+
+这才是 Session 模型的本来形态：**一台设备一个 Session，客户端/服务端只是通道方向，
+不是两类互斥资源**。同一台设备的所有通道必须声明同一个协议（协议是 Session 级属性），
+不一致会被编译拒绝（`session_kind_conflict`）。
+
+编译产物是 `SessionDescriptor[]`：一张图可含多台设备，每台设备一个 Session；
+一个进程可管理多张图，Session 之间互不影响。应用时按描述签名比对，签名未变的保留，
+变化的重建，因此热应用不必重启后端服务。
 
 编译是纯函数，不碰网络，因此校验失败能一次性全部报出并定位到节点。
 

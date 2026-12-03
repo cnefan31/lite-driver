@@ -137,7 +137,9 @@ public static class BuiltInNodeTypes
             new NodeField("heartbeatIntervalMs", "心跳间隔 ms", NodeFieldKind.Number, "5000", "探测帧发送间隔"),
             new NodeField("heartbeatMisses", "允许失联次数", NodeFieldKind.Number, "3", "连续多少次未回应判定链路失效"),
             new NodeField("heartbeatSilentMs", "静默上限 ms", NodeFieldKind.Number, "20000", "0 表示不限制"),
-            new NodeField("heartbeatResponseTimeoutMs", "探测超时 ms", NodeFieldKind.Number, "2000", "单次探测等待回应的超时")
+            new NodeField("heartbeatResponseTimeoutMs", "探测超时 ms", NodeFieldKind.Number, "2000", "单次探测等待回应的超时"),
+            new NodeField("sessionId", "所属设备 Session", NodeFieldKind.Text, "",
+                "同一台设备的所有通道填同一个 Id，运行时合并为一个 Session（多通道）")
         ];
 
         public string? Validate(GraphNode node, INodeTypeCatalogView catalog)
@@ -212,7 +214,9 @@ public static class BuiltInNodeTypes
             new NodeField("heartbeatIntervalMs", "心跳间隔 ms", NodeFieldKind.Number, "5000", "探测帧发送间隔"),
             new NodeField("heartbeatMisses", "允许失联次数", NodeFieldKind.Number, "3", "连续多少次未回应判定链路失效"),
             new NodeField("heartbeatSilentMs", "静默上限 ms", NodeFieldKind.Number, "20000", "0 表示不限制"),
-            new NodeField("heartbeatResponseTimeoutMs", "探测超时 ms", NodeFieldKind.Number, "2000", "单次探测等待回应的超时")
+            new NodeField("heartbeatResponseTimeoutMs", "探测超时 ms", NodeFieldKind.Number, "2000", "单次探测等待回应的超时"),
+            new NodeField("sessionId", "所属设备 Session", NodeFieldKind.Text, "",
+                "同一台设备的所有通道填同一个 Id，运行时合并为一个 Session（多通道）")
         ];
 
         public string? Validate(GraphNode node, INodeTypeCatalogView catalog)

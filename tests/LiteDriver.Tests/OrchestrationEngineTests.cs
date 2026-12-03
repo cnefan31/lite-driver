@@ -907,4 +907,101 @@ public sealed class OrchestrationEngineTests
         Assert.DoesNotContain(results, r =>
             r.Error?.Contains("未连接任何下游", StringComparison.Ordinal) == true);
     }
+
+    [Fact]
+    public async Task Should_MergeClientAndServerChannelsIntoOneSession()
+    {
+        // Session 模型：一台设备一个 Session，内部可含多个通道。
+        // client 节点与 server 节点若声明同一个 sessionId，必须合并成一个
+        // 含两条通道（Client + Server）的 SessionDescriptor，而不是两个单通道 Session。
+        await using var engine = NewEngine();
+
+        var graph = new OrchestrationGraph
+        {
+            Nodes =
+            [
+                new()
+                {
+                    Id = "cmd", NodeType = "client", Label = "下发通道",
+                    Settings = new Dictionary<string, string>(StringComparer.Ordinal)
+                    {
+                        ["sessionId"] = "device-1", ["kindId"] = "length-prefix",
+                        ["endpoints"] = "127.0.0.1:502"
+                    }
+                },
+                new()
+                {
+                    Id = "report", NodeType = "server", Label = "上报通道",
+                    Settings = new Dictionary<string, string>(StringComparer.Ordinal)
+                    {
+                        ["sessionId"] = "device-1", ["kindId"] = "length-prefix",
+                        ["host"] = "127.0.0.1", ["port"] = "0"
+                    }
+                },
+                new()
+                {
+                    Id = "other", NodeType = "client", Label = "另一台设备",
+                    Settings = new Dictionary<string, string>(StringComparer.Ordinal)
+                    {
+                        ["kindId"] = "length-prefix", ["endpoints"] = "127.0.0.1:503"
+                    }
+                }
+            ]
+        };
+
+        var report = await engine.ApplyAsync(graph);
+        Assert.True(report.Ok, string.Join("；", report.Issues.Select(i => i.Message)));
+
+        var sessions = engine.ExportDocument("s").Sessions!;
+        // 两个通道同属 device-1 → 一个 Session；另一台设备独立 → 共两个 Session。
+        Assert.Equal(2, sessions.Length);
+
+        var device = Assert.Single(sessions.Where(s => s.SessionId == "device-1"));
+        Assert.Equal(2, device.Channels.Length);
+        Assert.Contains(device.Channels, c => c.ChannelId == "cmd" && c.Direction == ChannelDirection.Client);
+        Assert.Contains(device.Channels, c => c.ChannelId == "report" && c.Direction == ChannelDirection.Server);
+        Assert.Equal("cmd", device.DefaultWriteChannelId);
+    }
+
+    [Fact]
+    public async Task Should_RejectSessionWithConflictingProtocols()
+    {
+        // 同一台设备的通道必须共用同一个协议（协议是 Session 级属性）。
+        await using var engine = new OrchestrationEngine(
+            [
+                new ProtocolRegistration("length-prefix", "长度前缀", "", [],
+                    static ctx => new LengthPrefixKind(ctx), LengthPrefixKind.ValidateSettings),
+                new ProtocolRegistration("fixed-length", "固定长度", "", [],
+                    static ctx => new FixedLengthKind(ctx), FixedLengthKind.ValidateSettings)
+            ],
+            codecs: []);
+
+        var graph = new OrchestrationGraph
+        {
+            Nodes =
+            [
+                new()
+                {
+                    Id = "a", NodeType = "client", Label = "A",
+                    Settings = new Dictionary<string, string>(StringComparer.Ordinal)
+                    {
+                        ["sessionId"] = "dev", ["kindId"] = "length-prefix", ["endpoints"] = "127.0.0.1:502"
+                    }
+                },
+                new()
+                {
+                    Id = "b", NodeType = "server", Label = "B",
+                    Settings = new Dictionary<string, string>(StringComparer.Ordinal)
+                    {
+                        ["sessionId"] = "dev", ["kindId"] = "fixed-length",
+                        ["host"] = "127.0.0.1", ["port"] = "0"
+                    }
+                }
+            ]
+        };
+
+        var report = await engine.ApplyAsync(graph);
+        Assert.False(report.Ok);
+        Assert.Contains(report.Issues, i => i.Code == "session_kind_conflict");
+    }
 }
